@@ -18,9 +18,11 @@ from ctd_processing.config import (
     HuberSettings,
     TrimmedMeanSettings,
     WinsorizedMeanSettings,
+    resolve_bin_variable_settings,
 )
 from ctd_processing.process.channel import Channel
 from ctd_processing.process.dataset import Dataset
+from ctd_processing.variables.catalog import PRACTICAL_SALINITY, Z
 
 # A real, validated example (found investigating a genuine practical
 # salinity outlier): a ~33.6-33.72 cluster of otherwise-agreeing values,
@@ -195,11 +197,8 @@ def _outlier_profile() -> Dataset:
     dataset.metadata.update(
         {"instrument_serial_number": 1, "source_file": "outlier.rsk"}
     )
-    dataset.add_channel("z", Channel(data=z, metadata={"units": "m"}))
-    dataset.add_channel(
-        "practical_salinity",
-        Channel(data=_OUTLIER_BIN, metadata={"units": "1"}),
-    )
+    dataset.add_channel(Z, Channel(data=z))
+    dataset.add_channel(PRACTICAL_SALINITY, Channel(data=_OUTLIER_BIN))
     dataset.metadata.update(
         {
             "profile_start_time": time.data[0],
@@ -220,10 +219,14 @@ def test_bin_profile_every_robust_method_resists_the_outlier(method) -> None:
     edges = np.array([0.0, -10.0])
 
     mean_result = bin_profile(
-        dataset, BinSettings(channel="z", method="mean"), edges
+        dataset,
+        resolve_bin_variable_settings(BinSettings(channel="z", method="mean")),
+        edges,
     )
     robust_result = bin_profile(
-        dataset, BinSettings(channel="z", method=method), edges
+        dataset,
+        resolve_bin_variable_settings(BinSettings(channel="z", method=method)),
+        edges,
     )
 
     mean_value = mean_result["practical_salinity"].squeeze().item()

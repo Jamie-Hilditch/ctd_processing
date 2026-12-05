@@ -12,6 +12,7 @@ from ctd_processing.cf_attrs import (
 )
 from ctd_processing.process.channel import Channel
 from ctd_processing.process.dataset import Dataset
+from ctd_processing.variables.catalog import SPICINESS, TEMPERATURE
 
 
 def test_sanitize_attr_passes_through_str_int_float() -> None:
@@ -88,6 +89,31 @@ def test_channel_attrs_omits_history_key_when_empty() -> None:
     channel = Channel(data=np.array([1.0]), metadata={"units": "m"})
 
     assert "history" not in channel_attrs(channel)
+
+
+def test_channel_attrs_merges_variable_cf_metadata() -> None:
+    """A variable's CF metadata is included, with channel extras on top."""
+    channel = Channel(
+        data=np.array([1.0]),
+        metadata={"source_channel_name": "temperature"},
+    )
+
+    attrs = channel_attrs(channel, TEMPERATURE)
+
+    assert attrs == {
+        "units": "degree_C",
+        "long_name": "Sea water temperature",
+        "standard_name": "sea_water_temperature",
+        "source_channel_name": "temperature",
+    }
+
+
+def test_channel_attrs_omits_missing_standard_name() -> None:
+    """A variable with no CF standard name contributes no standard_name."""
+    attrs = channel_attrs(Channel(data=np.array([1.0])), SPICINESS)
+
+    assert "standard_name" not in attrs
+    assert attrs["units"] == "kg m-3"
 
 
 def test_pop_history_splits_and_removes_key() -> None:

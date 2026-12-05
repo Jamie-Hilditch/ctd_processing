@@ -4,10 +4,13 @@ import numpy as np
 import pytest
 
 from ctd_processing.config import (
+    ChannelSettings,
     DespikeSettings,
     GeolocationSettings,
     ProcessSettings,
     RawChannelSettings,
+    VariableSettings,
+    resolve_variable_settings,
 )
 from ctd_processing.logging_utils import VERBOSE
 from ctd_processing.process.channel import Channel
@@ -18,6 +21,11 @@ from ctd_processing.process.raw_channels import (
     process_raw_channels,
     remove_holds,
     shift_time,
+)
+from ctd_processing.variables.catalog import (
+    ELECTRICAL_CONDUCTIVITY,
+    PRACTICAL_SALINITY,
+    TEMPERATURE,
 )
 
 _GEOLOCATION = GeolocationSettings(
@@ -426,58 +434,74 @@ def test_process_raw_channel_applies_despike_last() -> None:
     ]
 
 
+def _variable_settings(**kwargs) -> VariableSettings:
+    """Resolve `ProcessSettings(**kwargs)` into `VariableSettings`."""
+    return resolve_variable_settings(
+        ProcessSettings(geolocation=_GEOLOCATION, **kwargs)
+    )
+
+
 def _dataset_with_channels() -> Dataset:
     dataset = Dataset(time=Channel(data=np.array([0.0, 1.0, 2.0])))
+    dataset.add_channel(TEMPERATURE, Channel(data=np.array([1.0, 1.0, 2.0])))
     dataset.add_channel(
-        "sea_water_temperature", Channel(data=np.array([1.0, 1.0, 2.0]))
-    )
-    dataset.add_channel(
-        "sea_water_practical_salinity", Channel(data=np.array([5.0, 5.0, 5.0]))
+        ELECTRICAL_CONDUCTIVITY, Channel(data=np.array([5.0, 5.0, 5.0]))
     )
     return dataset
 
 
-def test_process_raw_channels_applies_configured_settings_by_name() -> None:
-    """A channel with a matching raw_channels entry uses its settings."""
+def test_process_raw_channels_applies_configured_settings() -> None:
+    """A variable with a matching raw_channels entry uses its settings."""
     dataset = _dataset_with_channels()
-    settings = ProcessSettings(
+    variable_settings = _variable_settings(
         raw_channels={
-            "sea_water_temperature": RawChannelSettings(
-                remove_holds=False, offset=1.0
-            )
+            "temperature": RawChannelSettings(remove_holds=False, offset=1.0)
         },
-        geolocation=_GEOLOCATION,
     )
 
-    result = process_raw_channels(dataset, settings)
+    result = process_raw_channels(dataset, variable_settings)
 
-    assert np.array_equal(
-        result.channels["sea_water_temperature"].data, [2.0, 2.0, 3.0]
-    )
+    assert np.array_equal(result.channels[TEMPERATURE].data, [2.0, 2.0, 3.0])
 
 
 def test_process_raw_channels_unconfigured_channel_uses_defaults() -> None:
-    """A channel with no raw_channels entry still gets remove_holds=True."""
+    """A variable with no raw_channels entry still gets remove_holds=True."""
     dataset = _dataset_with_channels()
 
-    result = process_raw_channels(
-        dataset, ProcessSettings(geolocation=_GEOLOCATION)
-    )
+    result = process_raw_channels(dataset, _variable_settings())
 
     assert np.array_equal(
-        result.channels["sea_water_practical_salinity"].data,
+        result.channels[ELECTRICAL_CONDUCTIVITY].data,
         [5.0, np.nan, np.nan],
         equal_nan=True,
     )
+
+
+def test_process_raw_channels_skips_derived_channels() -> None:
+    """A derived-variable channel is left untouched, even if despiked."""
+    dataset = _dataset_with_channels()
+    dataset.add_channel(
+        PRACTICAL_SALINITY,
+        Channel(data=np.array([35.0, 35.0, 35.0])),
+    )
+    variable_settings = _variable_settings(
+        channels={"practical_salinity": ChannelSettings(despike=True)}
+    )
+
+    result = process_raw_channels(dataset, variable_settings)
+
+    assert np.array_equal(
+        result.channels[PRACTICAL_SALINITY].data, [35.0, 35.0, 35.0]
+    )
+    assert result.channels[PRACTICAL_SALINITY].history == []
+    assert result.channels[TEMPERATURE].history != []
 
 
 def test_process_raw_channels_skips_time() -> None:
     """The 'time' channel is never processed, even if it looks like a hold."""
     dataset = _dataset_with_channels()
 
-    result = process_raw_channels(
-        dataset, ProcessSettings(geolocation=_GEOLOCATION)
-    )
+    result = process_raw_channels(dataset, _variable_settings())
 
     assert np.array_equal(result.time.data, [0.0, 1.0, 2.0])
     assert result.time.history == []
@@ -487,38 +511,32 @@ def test_process_raw_channels_returns_same_dataset() -> None:
     """process_raw_channels mutates in place and returns `dataset`."""
     dataset = _dataset_with_channels()
 
-    result = process_raw_channels(
-        dataset, ProcessSettings(geolocation=_GEOLOCATION)
-    )
+    result = process_raw_channels(dataset, _variable_settings())
 
     assert result is dataset
 
 
 def test_process_raw_channels_despikes_only_configured_channels() -> None:
-    """Only the channel named in `despike` is despiked."""
+    """Only the variable configured with despike = true is despiked."""
     dataset = Dataset(time=Channel(data=np.array([0.0, 1.0, 2.0, 3.0, 4.0])))
     dataset.add_channel(
-        "sea_water_temperature",
+        TEMPERATURE,
         Channel(data=np.array([1.0, 1.02, 0.98, 50.0, 1.01])),
     )
     dataset.add_channel(
-        "sea_water_electrical_conductivity",
+        ELECTRICAL_CONDUCTIVITY,
         Channel(data=np.array([1.0, 1.0, 1.0, 50.0, 1.0])),
     )
-
-    result = process_raw_channels(
-        dataset,
-        ProcessSettings(
-            geolocation=_GEOLOCATION,
-            raw_channels={
-                "sea_water_temperature": RawChannelSettings(remove_holds=False),
-                "sea_water_electrical_conductivity": RawChannelSettings(
-                    remove_holds=False
-                ),
-            },
-        ),
-        despike={"sea_water_temperature": DespikeSettings()},
+    variable_settings = _variable_settings(
+        raw_channels={
+            "temperature": RawChannelSettings(remove_holds=False),
+            "electrical_conductivity": RawChannelSettings(remove_holds=False),
+        },
+        channels={"temperature": ChannelSettings(despike=True)},
     )
+    assert variable_settings.despike[TEMPERATURE] == DespikeSettings()
 
-    assert np.isnan(result.channels["sea_water_temperature"].data[3])
-    assert result.channels["sea_water_electrical_conductivity"].data[3] == 50.0
+    result = process_raw_channels(dataset, variable_settings)
+
+    assert np.isnan(result.channels[TEMPERATURE].data[3])
+    assert result.channels[ELECTRICAL_CONDUCTIVITY].data[3] == 50.0

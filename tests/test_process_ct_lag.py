@@ -12,6 +12,11 @@ from ctd_processing.process._shift import shift_array
 from ctd_processing.process.channel import Channel
 from ctd_processing.process.ct_lag import calculate_ct_lag, process_ct_lag
 from ctd_processing.process.dataset import Dataset
+from ctd_processing.variables.catalog import (
+    ELECTRICAL_CONDUCTIVITY,
+    SEA_PRESSURE,
+    TEMPERATURE,
+)
 
 
 def _dataset(
@@ -23,10 +28,10 @@ def _dataset(
     n = len(conductivity)
     dataset = Dataset(time=Channel(data=np.arange(float(n))))
     dataset.add_channel(
-        "electrical_conductivity", Channel(data=conductivity.copy())
+        ELECTRICAL_CONDUCTIVITY, Channel(data=conductivity.copy())
     )
-    dataset.add_channel("temperature", Channel(data=temperature.copy()))
-    dataset.add_channel("sea_pressure", Channel(data=sea_pressure.copy()))
+    dataset.add_channel(TEMPERATURE, Channel(data=temperature.copy()))
+    dataset.add_channel(SEA_PRESSURE, Channel(data=sea_pressure.copy()))
     return dataset
 
 
@@ -121,15 +126,10 @@ def test_calculate_ct_lag_respects_sea_pressure_range(
 def test_calculate_ct_lag_missing_channel_raises(missing_channel: str) -> None:
     """A missing required channel raises ValueError naming it."""
     n = 5
-    channels = {
-        "electrical_conductivity": np.arange(float(n)),
-        "temperature": np.arange(float(n)),
-        "sea_pressure": np.arange(float(n)),
-    }
-    del channels[missing_channel]
     dataset = Dataset(time=Channel(data=np.arange(float(n))))
-    for name, data in channels.items():
-        dataset.add_channel(name, Channel(data=data))
+    for variable in (ELECTRICAL_CONDUCTIVITY, TEMPERATURE, SEA_PRESSURE):
+        if variable.name != missing_channel:
+            dataset.add_channel(variable, Channel(data=np.arange(float(n))))
 
     with pytest.raises(ValueError, match=missing_channel):
         calculate_ct_lag(dataset, [], CTLagSettings())
@@ -184,14 +184,14 @@ def test_process_ct_lag_disabled_skips_and_logs_info(
 ) -> None:
     """settings.enabled=False leaves the dataset untouched."""
     dataset = _dataset(np.arange(5.0), np.arange(5.0), np.arange(5.0))
-    original = dataset.channels["electrical_conductivity"].data.copy()
+    original = dataset.channels[ELECTRICAL_CONDUCTIVITY].data.copy()
     caplog.set_level(logging.INFO, logger="ctd_processing.process.ct_lag")
 
     result = process_ct_lag(dataset, [], CTLagSettings(enabled=False))
 
     assert result is dataset
     assert np.array_equal(
-        result.channels["electrical_conductivity"].data, original
+        result.channels[ELECTRICAL_CONDUCTIVITY].data, original
     )
     messages = [record.getMessage() for record in caplog.records]
     assert any("not enabled" in m for m in messages)
@@ -221,10 +221,10 @@ def test_process_ct_lag_enabled_applies_calculated_shift(
 
     assert result is dataset
     expected = shift_array(conductivity_measured, -true_shift)
-    actual = result.channels["electrical_conductivity"].data
+    actual = result.channels[ELECTRICAL_CONDUCTIVITY].data
     np.testing.assert_array_equal(actual[20:-20], expected[20:-20])
 
-    history = result.channels["electrical_conductivity"].history
+    history = result.channels[ELECTRICAL_CONDUCTIVITY].history
     assert any("shifted by" in entry for entry in history)
 
     messages = [record.getMessage() for record in caplog.records]

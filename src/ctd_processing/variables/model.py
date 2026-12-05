@@ -288,7 +288,26 @@ type ChannelVariable = RawVariable | DerivedVariable
 """The kinds of variable that can be stored as a `Dataset` channel."""
 
 
-def resolve(outputs: Iterable[Variable]) -> tuple[Variable, ...]:
+def _never_available(variable: Variable) -> bool:
+    """Treat no variable as already available.
+
+    Parameters
+    ----------
+    variable : Variable
+        Ignored.
+
+    Returns
+    -------
+    bool
+        Always ``False``.
+    """
+    return False
+
+
+def resolve(
+    outputs: Iterable[Variable],
+    available: Callable[[Variable], bool] = _never_available,
+) -> tuple[Variable, ...]:
     """Order every variable needed to compute `outputs`.
 
     Walks the dependency graph depth-first and returns each variable after
@@ -301,6 +320,12 @@ def resolve(outputs: Iterable[Variable]) -> tuple[Variable, ...]:
     ----------
     outputs : Iterable[Variable]
         The variables wanted.
+    available : Callable[[Variable], bool], optional
+        Reports whether a variable's value is already available, so need
+        not be computed. An available variable is still returned, but its
+        own dependencies are not walked (unless something else needs
+        them). Optional; by default nothing is available, so every
+        transitive dependency is returned.
 
     Returns
     -------
@@ -315,8 +340,9 @@ def resolve(outputs: Iterable[Variable]) -> tuple[Variable, ...]:
     def visit(variable: Variable) -> None:
         if variable in ordered:
             return
-        for dependency in variable.dependencies:
-            visit(dependency)
+        if not available(variable):
+            for dependency in variable.dependencies:
+                visit(dependency)
         ordered[variable] = None
 
     for output in outputs:

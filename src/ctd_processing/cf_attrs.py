@@ -26,8 +26,18 @@ import numpy as np
 if TYPE_CHECKING:
     from ctd_processing.process.channel import Channel
     from ctd_processing.process.dataset import Dataset
+    from ctd_processing.variables.model import Variable
 
-__all__ = ["channel_attrs", "dataset_attrs", "pop_history", "sanitize_attr"]
+__all__ = [
+    "CF_ATTR_KEYS",
+    "channel_attrs",
+    "dataset_attrs",
+    "pop_history",
+    "sanitize_attr",
+]
+
+CF_ATTR_KEYS = frozenset({"units", "long_name", "standard_name"})
+"""Attributes that come from a variable's CF metadata, not its channel."""
 
 
 def sanitize_attr(value: Any) -> Any:
@@ -91,28 +101,40 @@ def dataset_attrs(dataset: Dataset) -> dict[str, Any]:
     return attrs
 
 
-def channel_attrs(channel: Channel) -> dict[str, Any]:
+def channel_attrs(
+    channel: Channel, variable: Variable | None = None
+) -> dict[str, Any]:
     """Build netCDF/xarray variable attributes for one `Channel`.
 
     Parameters
     ----------
     channel : Channel
         The channel to build variable attributes for.
+    variable : Variable or None, optional
+        The variable `channel` holds, whose CF metadata supplies
+        ``units``/``long_name``/``standard_name``. Optional; ``None`` (the
+        default) for a channel that is not a catalogued variable, such as
+        `Dataset.time`.
 
     Returns
     -------
     dict[str, Any]
-        `channel.metadata` with `None`-valued keys dropped (already
-        CF-shaped: ``units``/``long_name``/``standard_name``/
-        ``source_channel_name``), plus a ``history`` key holding
-        `channel.history`, semicolon-joined, when `channel.history` is
-        non-empty.
+        `variable`'s CF attributes (see
+        `ctd_processing.variables.model.CFMetadata.to_attrs`), updated with
+        `channel.metadata` minus `None`-valued keys, plus a ``history`` key
+        holding `channel.history`, semicolon-joined, when `channel.history`
+        is non-empty.
     """
-    attrs = {
-        key: value
-        for key, value in channel.metadata.items()
-        if value is not None
-    }
+    attrs: dict[str, Any] = (
+        variable.cf_metadata.to_attrs() if variable is not None else {}
+    )
+    attrs.update(
+        {
+            key: value
+            for key, value in channel.metadata.items()
+            if value is not None
+        }
+    )
     if channel.history:
         attrs["history"] = "; ".join(channel.history)
     return attrs

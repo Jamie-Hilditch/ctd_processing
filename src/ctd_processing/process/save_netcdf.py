@@ -11,15 +11,23 @@ from pathlib import Path
 import numpy as np
 import xarray as xr
 
-from ctd_processing.cf_attrs import channel_attrs, dataset_attrs, pop_history
+from ctd_processing.cf_attrs import (
+    channel_attrs,
+    dataset_attrs,
+    pop_history,
+)
 from ctd_processing.config import (
     NetcdfCompressionSettings,
     ProcessSettings,
-    resolve_output_dtype,
+    VariableSettings,
 )
 from ctd_processing.logging_utils import log_verbose
 from ctd_processing.process.channel import Channel
 from ctd_processing.process.dataset import Dataset
+from ctd_processing.process.file_variables import (
+    channel_metadata_from_attrs,
+    channel_variable_for_name,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -65,10 +73,14 @@ def read_netcdf(path: Path) -> Dataset:
     """Read a `Dataset` back from a netCDF file written by `write_netcdf`.
 
     Reverses `write_netcdf`: the ``time`` coordinate becomes `Dataset.time`,
-    every other data variable becomes a `Channel` keyed by its variable
-    name, and each variable's/the file's attributes become that
+    every other data variable becomes a `Channel` keyed by the catalog
+    variable of that name (see
+    `ctd_processing.process.file_variables.channel_variable_for_name`; a
+    name that is not a catalogued raw or derived variable is skipped with a
+    warning), and each variable's/the file's attributes become that
     `Channel`'s/the `Dataset`'s `metadata` and `history` (see
-    `ctd_processing.cf_attrs.pop_history`). Channels are attached
+    `ctd_processing.cf_attrs.pop_history`), minus the CF attributes that
+    come from the variable itself. Channels are attached
     directly to `Dataset.channels`, bypassing `Dataset.add_channel`, so
     that loading a file does not itself inject extra "added channel"
     entries into `history` beyond what `write_netcdf` actually wrote --
@@ -106,12 +118,16 @@ def read_netcdf(path: Path) -> Dataset:
             history=pop_history(global_attrs),
         )
 
-        for name, variable in xr_dataset.data_vars.items():
-            variable_attrs = dict(variable.attrs)
-            dataset.channels[str(name)] = Channel(
-                data=variable.to_numpy(),
-                metadata=variable_attrs,
-                history=pop_history(variable_attrs),
+        for name, data_array in xr_dataset.data_vars.items():
+            variable = channel_variable_for_name(str(name), path)
+            if variable is None:
+                continue
+            variable_attrs = dict(data_array.attrs)
+            history = pop_history(variable_attrs)
+            dataset.channels[variable] = Channel(
+                data=data_array.to_numpy(),
+                metadata=channel_metadata_from_attrs(variable_attrs),
+                history=history,
             )
 
     log_verbose(logger, "read netCDF profile file: %s", path)
@@ -119,14 +135,18 @@ def read_netcdf(path: Path) -> Dataset:
 
 
 def write_netcdf(
-    dataset: Dataset, path: Path, process_settings: ProcessSettings
+    dataset: Dataset,
+    path: Path,
+    process_settings: ProcessSettings,
+    variable_settings: VariableSettings,
 ) -> Path:
     """Write `dataset` to `path` as a CF-compliant netCDF file.
 
-    Every channel in `dataset.channels` becomes a data variable along a
-    single ``time`` dimension; `dataset.time` itself becomes the ``time``
-    coordinate. Each channel's `Channel.metadata` (already
-    CF-shaped) becomes that variable's attributes, plus a ``history``
+    Every channel in `dataset.channels` becomes a data variable, named
+    after its catalog variable, along a single ``time`` dimension;
+    `dataset.time` itself becomes the ``time`` coordinate. Each variable's
+    attributes are its catalog CF metadata plus its `Channel.metadata`
+    (see `ctd_processing.cf_attrs.channel_attrs`), plus a ``history``
     attribute from `Channel.history` when non-empty -- attached to the
     variable it actually describes, not merged into one global blob.
     `dataset.metadata` becomes global attributes (`None` values dropped,
@@ -134,7 +154,8 @@ def write_netcdf(
     `ctd_processing.cf_attrs.sanitize_attr`), and
     `dataset.history` becomes the global ``history`` attribute. Every
     floating-point channel is cast to its resolved output dtype (see
-    `ctd_processing.config.resolve_output_dtype`) before being written,
+    `ctd_processing.config.VariableSettings.output_dtype`) before being
+    written,
     then compressed per `process_settings.netcdf_compression` (see
     `ctd_processing.config.NetcdfCompressionSettings` and
     `netcdf_compression_encoding`); `time` is left at its own dtype and
@@ -150,8 +171,9 @@ def write_netcdf(
         File to write to. Its parent directory is created if it does not
         already exist.
     process_settings : ProcessSettings
-        Supplies `output_dtype`/`channels` for
-        `ctd_processing.config.resolve_output_dtype`.
+        Supplies `netcdf_compression`.
+    variable_settings : VariableSettings
+        Supplies each channel's output dtype.
 
     Returns
     -------
@@ -162,10 +184,11 @@ def write_netcdf(
 
     data_vars = {}
     encoding = {}
-    for name, channel in dataset.channels.items():
+    for variable, channel in dataset.channels.items():
+        name = variable.name
         data = channel.data
         if np.issubdtype(data.dtype, np.floating):
-            dtype = resolve_output_dtype(process_settings, name)
+            dtype = variable_settings.output_dtype(variable)
             data = data.astype(dtype, copy=False)
             variable_encoding = netcdf_compression_encoding(
                 data.dtype, process_settings.netcdf_compression
@@ -173,7 +196,7 @@ def write_netcdf(
             if variable_encoding is not None:
                 encoding[name] = variable_encoding
         data_vars[name] = xr.DataArray(
-            data, dims=("time",), attrs=channel_attrs(channel)
+            data, dims=("time",), attrs=channel_attrs(channel, variable)
         )
 
     time_attrs = channel_attrs(dataset.time)

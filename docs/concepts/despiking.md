@@ -110,7 +110,7 @@ are different: they're computed per profile, but their rejection
 threshold is fit **pooled across every cast in the deployment** rather
 than per cast. A GPD fit is more stable with more data, and one cast
 alone is a much smaller sample than a whole deployment. This is why
-`compute_derived_variables` processes a deployment's entire list of
+`compute_variables` processes a deployment's entire list of
 profiles for one quantity at a time, rather than one profile fully
 top-to-bottom before starting the next — see
 [The processing pipeline](pipeline.md) for exactly where this runs. Every

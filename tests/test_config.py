@@ -1,11 +1,13 @@
 """Tests for ctd_processing.config."""
 
 import datetime
+import logging
 
 import pytest
 from pydantic import ValidationError
 
 from ctd_processing.config import (
+    DERIVED_OUTPUT_FLAGS,
     BinChannelSettings,
     BinSettings,
     BiweightSettings,
@@ -32,10 +34,21 @@ from ctd_processing.config import (
     load_settings,
     merge_overrides,
     parse_overrides,
-    resolve_bin_method,
-    resolve_despike_settings,
-    resolve_output_dtype,
+    resolve_bin_variable_settings,
     resolve_process_settings,
+    resolve_variable_settings,
+)
+from ctd_processing.variables.catalog import (
+    ABSOLUTE_SALINITY,
+    CONSERVATIVE_TEMPERATURE,
+    DENSITY_ANOMALY,
+    ELECTRICAL_CONDUCTIVITY,
+    LATITUDE,
+    PRACTICAL_SALINITY,
+    SEA_PRESSURE,
+    SPICINESS,
+    TEMPERATURE,
+    Z,
 )
 
 _GEOLOCATION = GeolocationSettings(
@@ -753,13 +766,13 @@ def test_process_raw_channels_rejects_unknown_key(tmp_path) -> None:
         load_settings(config_path)
 
 
-def test_process_atmospheric_pressure_defaults_to_none(tmp_path) -> None:
-    """process.atmospheric_pressure defaults to None (trust sea_pressure)."""
+def test_process_atmospheric_pressure_defaults_to_standard(tmp_path) -> None:
+    """process.atmospheric_pressure defaults to 10.1325 dbar (1 atm)."""
     settings = load_settings(
         set_=[f'paths.rsk_directory="{(tmp_path / "rsk").as_posix()}"']
         + _other_paths(tmp_path)
     )
-    assert settings.process.atmospheric_pressure is None
+    assert settings.process.atmospheric_pressure == 10.1325
 
 
 def test_process_atmospheric_pressure_can_be_overridden(tmp_path) -> None:
@@ -1258,20 +1271,23 @@ def test_process_despiking_defaults(tmp_path) -> None:
     assert settings.process.channels == {}
 
 
-def test_resolve_despike_settings_omits_unconfigured_channels() -> None:
+def test_resolve_variable_settings_despike_omits_unconfigured() -> None:
     """A channel with despike left at False has no resolved settings."""
     process_settings = ProcessSettings(
         geolocation=_GEOLOCATION,
-        channels={"practical_salinity": ChannelSettings(despike=True)},
+        channels={
+            "practical_salinity": ChannelSettings(despike=True),
+            "temperature": ChannelSettings(output_dtype="float64"),
+        },
     )
 
-    resolved = resolve_despike_settings(process_settings)
+    resolved = resolve_variable_settings(process_settings).despike
 
-    assert set(resolved) == {"practical_salinity"}
-    assert "sea_water_temperature" not in resolved
+    assert set(resolved) == {PRACTICAL_SALINITY}
+    assert TEMPERATURE not in resolved
 
 
-def test_resolve_despike_settings_uses_defaults_for_plain_true() -> None:
+def test_resolve_variable_settings_despike_uses_defaults() -> None:
     """Despike = true uses despiking's project-wide defaults as-is."""
     process_settings = ProcessSettings(
         geolocation=_GEOLOCATION,
@@ -1281,14 +1297,14 @@ def test_resolve_despike_settings_uses_defaults_for_plain_true() -> None:
         channels={"practical_salinity": ChannelSettings(despike=True)},
     )
 
-    resolved = resolve_despike_settings(process_settings)
+    resolved = resolve_variable_settings(process_settings).despike
 
-    assert resolved["practical_salinity"] == DespikeSettings(
+    assert resolved[PRACTICAL_SALINITY] == DespikeSettings(
         fit_percentile=85.0, reference_window_length=5
     )
 
 
-def test_resolve_despike_settings_merges_partial_override() -> None:
+def test_resolve_variable_settings_despike_merges_partial_override() -> None:
     """A partial per-channel override changes only the given fields."""
     process_settings = ProcessSettings(
         geolocation=_GEOLOCATION,
@@ -1303,13 +1319,13 @@ def test_resolve_despike_settings_merges_partial_override() -> None:
         },
     )
 
-    resolved = resolve_despike_settings(process_settings)
+    resolved = resolve_variable_settings(process_settings).despike
 
-    assert resolved["practical_salinity"].fit_percentile == 95.0
-    assert resolved["practical_salinity"].reference_window_length == 5
+    assert resolved[PRACTICAL_SALINITY].fit_percentile == 95.0
+    assert resolved[PRACTICAL_SALINITY].reference_window_length == 5
 
 
-def test_resolve_despike_settings_merges_rejection_method_override() -> None:
+def test_resolve_variable_settings_despike_merges_rejection_method() -> None:
     """A channel can override rejection_method/rejection_threshold alone."""
     process_settings = ProcessSettings(
         geolocation=_GEOLOCATION,
@@ -1324,15 +1340,13 @@ def test_resolve_despike_settings_merges_rejection_method_override() -> None:
         },
     )
 
-    resolved = resolve_despike_settings(process_settings)
+    resolved = resolve_variable_settings(process_settings).despike
 
-    assert resolved["temperature"].rejection_method == "absolute_threshold"
-    assert resolved["temperature"].rejection_threshold == 0.05
+    assert resolved[TEMPERATURE].rejection_method == "absolute_threshold"
+    assert resolved[TEMPERATURE].rejection_threshold == 0.05
 
 
-def test_resolve_despike_settings_ignores_despiking_when_despike_false() -> (
-    None
-):
+def test_resolve_variable_settings_despike_ignored_when_false() -> None:
     """A despiking override has no effect unless despike is True."""
     process_settings = ProcessSettings(
         geolocation=_GEOLOCATION,
@@ -1343,9 +1357,189 @@ def test_resolve_despike_settings_ignores_despiking_when_despike_false() -> (
         },
     )
 
-    resolved = resolve_despike_settings(process_settings)
+    resolved = resolve_variable_settings(process_settings).despike
 
-    assert resolved == {}
+    assert dict(resolved) == {}
+
+
+def test_resolve_variable_settings_raw_channels() -> None:
+    """raw_channels entries are keyed by their catalog RawVariable."""
+    temperature_settings = RawChannelSettings(shift=1)
+    process_settings = ProcessSettings(
+        geolocation=_GEOLOCATION,
+        raw_channels={"temperature": temperature_settings},
+    )
+
+    resolved = resolve_variable_settings(process_settings)
+
+    assert dict(resolved.raw_channels) == {TEMPERATURE: temperature_settings}
+    assert resolved.raw_channel_settings(TEMPERATURE) == temperature_settings
+    assert (
+        resolved.raw_channel_settings(ELECTRICAL_CONDUCTIVITY)
+        == RawChannelSettings()
+    )
+
+
+def test_resolve_variable_settings_derived_outputs_in_field_order() -> None:
+    """derived_outputs follows DerivedVariablesSettings field order."""
+    process_settings = ProcessSettings(
+        geolocation=_GEOLOCATION,
+        derived_variables=DerivedVariablesSettings(
+            z=False,
+            practical_salinity=False,
+            absolute_salinity=True,
+            conservative_temperature=True,
+            potential_density=True,
+            spiciness=True,
+        ),
+    )
+
+    resolved = resolve_variable_settings(process_settings)
+
+    assert resolved.derived_outputs == (
+        ABSOLUTE_SALINITY,
+        CONSERVATIVE_TEMPERATURE,
+        DENSITY_ANOMALY,
+        SPICINESS,
+    )
+
+
+def test_resolve_variable_settings_default_derived_outputs() -> None:
+    """The default derived outputs are the default-enabled flags."""
+    resolved = resolve_variable_settings(
+        ProcessSettings(geolocation=_GEOLOCATION)
+    )
+
+    assert resolved.derived_outputs == (
+        Z,
+        PRACTICAL_SALINITY,
+        ABSOLUTE_SALINITY,
+        CONSERVATIVE_TEMPERATURE,
+        DENSITY_ANOMALY,
+    )
+
+
+def test_derived_output_flags_cover_every_derived_variables_field() -> None:
+    """Every DerivedVariablesSettings field maps to a derived variable."""
+    assert set(DERIVED_OUTPUT_FLAGS) == set(
+        DerivedVariablesSettings.model_fields
+    )
+
+
+def test_resolve_variable_settings_atmospheric_pressure() -> None:
+    """atmospheric_pressure is carried through unchanged."""
+    resolved = resolve_variable_settings(
+        ProcessSettings(geolocation=_GEOLOCATION, atmospheric_pressure=10.05)
+    )
+
+    assert resolved.atmospheric_pressure == 10.05
+
+
+def test_resolve_variable_settings_read_channels() -> None:
+    """read_channels names resolve to catalogued RawVariables, in order."""
+    process_settings = ProcessSettings(
+        geolocation=_GEOLOCATION,
+        read_channels=["electrical_conductivity", "temperature"],
+    )
+
+    resolved = resolve_variable_settings(process_settings)
+
+    assert resolved.read_channels == (ELECTRICAL_CONDUCTIVITY, TEMPERATURE)
+
+
+def test_resolve_variable_settings_read_channels_default_empty() -> None:
+    """An empty read_channels resolves to an empty tuple (read all)."""
+    resolved = resolve_variable_settings(
+        ProcessSettings(geolocation=_GEOLOCATION)
+    )
+
+    assert resolved.read_channels == ()
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "not_a_variable",
+        # pyrsktools source name, not a catalog name
+        "conductivity",
+        # derived, not raw
+        "practical_salinity",
+        "sea_pressure",
+        # metadata, not raw
+        "latitude",
+    ],
+)
+def test_resolve_variable_settings_read_channels_rejects_non_raw(
+    name: str,
+) -> None:
+    """read_channels must name catalogued raw variables."""
+    process_settings = ProcessSettings(
+        geolocation=_GEOLOCATION, read_channels=[name]
+    )
+
+    with pytest.raises(ValueError, match="process.read_channels"):
+        resolve_variable_settings(process_settings)
+
+
+def test_resolve_variable_settings_warns_on_unknown_raw_channel(
+    caplog,
+) -> None:
+    """A non-raw raw_channels key is ignored with a WARNING."""
+    process_settings = ProcessSettings(
+        geolocation=_GEOLOCATION,
+        raw_channels={
+            "not_a_variable": RawChannelSettings(shift=1),
+            "practical_salinity": RawChannelSettings(shift=1),
+            "temperature": RawChannelSettings(shift=1),
+        },
+    )
+
+    with caplog.at_level(logging.WARNING, logger="ctd_processing.config"):
+        resolved = resolve_variable_settings(process_settings)
+
+    assert set(resolved.raw_channels) == {TEMPERATURE}
+    messages = [
+        r.getMessage() for r in caplog.records if r.levelno == logging.WARNING
+    ]
+    assert any(
+        "Ignoring [process.raw_channels.not_a_variable]" in m
+        and "not a catalogued raw variable" in m
+        for m in messages
+    )
+    assert any(
+        "Ignoring [process.raw_channels.practical_salinity]" in m
+        for m in messages
+    )
+
+
+def test_resolve_variable_settings_warns_on_unknown_channel(caplog) -> None:
+    """A non-channel-variable channels key is ignored with a WARNING."""
+    process_settings = ProcessSettings(
+        geolocation=_GEOLOCATION,
+        channels={
+            "not_a_variable": ChannelSettings(
+                despike=True, output_dtype="float64"
+            ),
+            LATITUDE.name: ChannelSettings(despike=True),
+            "sea_pressure": ChannelSettings(despike=True),
+        },
+    )
+
+    with caplog.at_level(logging.WARNING, logger="ctd_processing.config"):
+        resolved = resolve_variable_settings(process_settings)
+
+    assert set(resolved.despike) == {SEA_PRESSURE}
+    assert dict(resolved.output_dtypes) == {}
+    messages = [
+        r.getMessage() for r in caplog.records if r.levelno == logging.WARNING
+    ]
+    assert any(
+        "Ignoring [process.channels.not_a_variable]" in m
+        and "not a catalogued raw or derived variable" in m
+        for m in messages
+    )
+    assert any("Ignoring [process.channels.latitude]" in m for m in messages)
+    assert not any("sea_pressure" in m for m in messages)
 
 
 def test_load_settings_rejects_invalid_despike_channel_override(
@@ -1398,40 +1592,50 @@ def test_bin_channel_settings_defaults_to_inherit() -> None:
     assert BinChannelSettings().method is None
 
 
-def test_resolve_bin_method_inherits_project_wide_default() -> None:
+def test_resolve_bin_variable_settings_inherits_default() -> None:
     """A channel with no entry in `channels` inherits `method`."""
     settings = BinSettings(method="median")
 
-    method, resolved = resolve_bin_method(settings, "practical_salinity")
+    resolved = resolve_bin_variable_settings(settings)
 
-    assert method == "median"
-    assert resolved is None
+    assert resolved.method(PRACTICAL_SALINITY) == ("median", None)
+    assert resolved.default_method == ("median", None)
 
 
-def test_resolve_bin_method_returns_none_for_mean_and_median() -> None:
+def test_resolve_bin_variable_settings_mean_has_no_settings() -> None:
     """mean/median take no parameters, so their settings are None."""
     settings = BinSettings(method="mean")
 
-    method, resolved = resolve_bin_method(settings, "practical_salinity")
+    resolved = resolve_bin_variable_settings(settings)
 
-    assert method == "mean"
-    assert resolved is None
+    assert resolved.method(PRACTICAL_SALINITY) == ("mean", None)
 
 
-def test_resolve_bin_method_honors_per_channel_override() -> None:
+def test_resolve_bin_variable_settings_resolves_bin_channel() -> None:
+    """bin.channel resolves to its catalog variable."""
+    assert resolve_bin_variable_settings(BinSettings()).channel is Z
+    assert (
+        resolve_bin_variable_settings(
+            BinSettings(channel="sea_pressure")
+        ).channel
+        is SEA_PRESSURE
+    )
+
+
+def test_resolve_bin_variable_settings_honors_per_channel_override() -> None:
     """A channel's `method` override wins over the project-wide default."""
     settings = BinSettings(
         method="mean",
         channels={"practical_salinity": BinChannelSettings(method="huber")},
     )
 
-    method, resolved = resolve_bin_method(settings, "practical_salinity")
+    resolved = resolve_bin_variable_settings(settings)
 
-    assert method == "huber"
-    assert resolved == HuberSettings()
+    assert resolved.method(PRACTICAL_SALINITY) == ("huber", HuberSettings())
+    assert resolved.method(TEMPERATURE) == ("mean", None)
 
 
-def test_resolve_bin_method_uses_defaults_for_plain_override() -> None:
+def test_resolve_bin_variable_settings_plain_override_uses_defaults() -> None:
     """A method override with no settings override.
 
     Uses the project-wide defaults for that method as-is.
@@ -1442,13 +1646,15 @@ def test_resolve_bin_method_uses_defaults_for_plain_override() -> None:
         channels={"practical_salinity": BinChannelSettings(method="huber")},
     )
 
-    method, resolved = resolve_bin_method(settings, "practical_salinity")
+    resolved = resolve_bin_variable_settings(settings)
 
-    assert method == "huber"
-    assert resolved == HuberSettings(k=2.0, max_iter=50)
+    assert resolved.method(PRACTICAL_SALINITY) == (
+        "huber",
+        HuberSettings(k=2.0, max_iter=50),
+    )
 
 
-def test_resolve_bin_method_merges_partial_override() -> None:
+def test_resolve_bin_variable_settings_merges_partial_override() -> None:
     """A partial per-channel settings override changes only given fields."""
     settings = BinSettings(
         method="huber",
@@ -1456,15 +1662,20 @@ def test_resolve_bin_method_merges_partial_override() -> None:
         channels={"practical_salinity": BinChannelSettings(huber={"k": 4.0})},
     )
 
-    method, resolved = resolve_bin_method(settings, "practical_salinity")
+    resolved = resolve_bin_variable_settings(settings)
 
+    method, method_settings = resolved.method(PRACTICAL_SALINITY)
     assert method == "huber"
-    assert isinstance(resolved, HuberSettings)
-    assert resolved.k == 4.0
-    assert resolved.max_iter == 50
+    assert isinstance(method_settings, HuberSettings)
+    assert method_settings.k == 4.0
+    assert method_settings.max_iter == 50
+    assert resolved.method(TEMPERATURE) == (
+        "huber",
+        HuberSettings(k=2.0, max_iter=50),
+    )
 
 
-def test_resolve_bin_method_merges_partial_override_per_method() -> None:
+def test_resolve_bin_variable_settings_merges_per_method() -> None:
     """The merge picks the settings field matching the resolved method."""
     settings = BinSettings(
         trimmed_mean=TrimmedMeanSettings(proportion_to_cut=0.3),
@@ -1475,21 +1686,17 @@ def test_resolve_bin_method_merges_partial_override_per_method() -> None:
                 method="trimmed_mean",
                 trimmed_mean={"proportion_to_cut": 0.1},
             ),
-            "sea_water_temperature": BinChannelSettings(
-                method="winsorized_mean"
-            ),
+            "temperature": BinChannelSettings(method="winsorized_mean"),
             "conservative_temperature": BinChannelSettings(method="biweight"),
         },
     )
 
-    salinity_method, salinity_settings = resolve_bin_method(
-        settings, "practical_salinity"
-    )
-    temperature_method, temperature_settings = resolve_bin_method(
-        settings, "sea_water_temperature"
-    )
-    conservative_method, conservative_settings = resolve_bin_method(
-        settings, "conservative_temperature"
+    resolved = resolve_bin_variable_settings(settings)
+
+    salinity_method, salinity_settings = resolved.method(PRACTICAL_SALINITY)
+    temperature_method, temperature_settings = resolved.method(TEMPERATURE)
+    conservative_method, conservative_settings = resolved.method(
+        CONSERVATIVE_TEMPERATURE
     )
 
     assert salinity_method == "trimmed_mean"
@@ -1499,6 +1706,38 @@ def test_resolve_bin_method_merges_partial_override_per_method() -> None:
     assert temperature_settings == WinsorizedMeanSettings(limits=0.3)
     assert conservative_method == "biweight"
     assert conservative_settings == BiweightSettings(c=5.0)
+
+
+@pytest.mark.parametrize("channel", ["not_a_variable", "latitude", "pressure"])
+def test_resolve_bin_variable_settings_rejects_unknown_bin_channel(
+    channel: str,
+) -> None:
+    """bin.channel must name a catalogued raw or derived variable."""
+    with pytest.raises(ValueError, match="bin.channel"):
+        resolve_bin_variable_settings(BinSettings(channel=channel))
+
+
+def test_resolve_bin_variable_settings_warns_on_unknown_channel(
+    caplog,
+) -> None:
+    """A non-channel-variable bin.channels key is ignored with a WARNING."""
+    settings = BinSettings(
+        method="mean",
+        channels={
+            "not_a_variable": BinChannelSettings(method="median"),
+            "temperature": BinChannelSettings(method="median"),
+        },
+    )
+
+    with caplog.at_level(logging.WARNING, logger="ctd_processing.config"):
+        resolved = resolve_bin_variable_settings(settings)
+
+    assert set(resolved.methods) == {TEMPERATURE}
+    assert any(
+        r.levelno == logging.WARNING
+        and "Ignoring [bin.channels.not_a_variable]" in r.getMessage()
+        for r in caplog.records
+    )
 
 
 def test_load_settings_rejects_invalid_bin_channel_override(
@@ -1628,14 +1867,17 @@ def test_process_and_bin_netcdf_compression_are_independent_instances() -> None:
     assert bin_settings.netcdf_compression.complevel == 4
 
 
-def test_resolve_output_dtype_falls_back_to_project_default() -> None:
+def test_resolve_variable_settings_output_dtype_default() -> None:
     """A channel with no output_dtype override uses the project default."""
-    process_settings = ProcessSettings(geolocation=_GEOLOCATION)
+    resolved = resolve_variable_settings(
+        ProcessSettings(geolocation=_GEOLOCATION)
+    )
 
-    assert resolve_output_dtype(process_settings, "temperature") == "float32"
+    assert resolved.default_output_dtype == "float32"
+    assert resolved.output_dtype(TEMPERATURE) == "float32"
 
 
-def test_resolve_output_dtype_uses_channel_override() -> None:
+def test_resolve_variable_settings_output_dtype_override() -> None:
     """A channel's own output_dtype overrides the project default."""
     process_settings = ProcessSettings(
         geolocation=_GEOLOCATION,
@@ -1645,11 +1887,10 @@ def test_resolve_output_dtype_uses_channel_override() -> None:
         },
     )
 
-    assert (
-        resolve_output_dtype(process_settings, "practical_salinity")
-        == "float64"
-    )
-    assert resolve_output_dtype(process_settings, "temperature") == "float32"
+    resolved = resolve_variable_settings(process_settings)
+
+    assert resolved.output_dtype(PRACTICAL_SALINITY) == "float64"
+    assert resolved.output_dtype(TEMPERATURE) == "float32"
 
 
 def test_instruments_and_deployments_default_to_empty(tmp_path) -> None:

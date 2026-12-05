@@ -20,6 +20,7 @@ import profinder
 
 from ctd_processing.config import ProfileSettings
 from ctd_processing.process.dataset import Dataset
+from ctd_processing.variables.catalog import SEA_PRESSURE
 
 logger = logging.getLogger(__name__)
 
@@ -67,7 +68,7 @@ def find_profiles(dataset: Dataset, settings: ProfileSettings) -> list[Profile]:
     ----------
     dataset : Dataset
         The dataset to identify profiles in. Must have a `sea_pressure`
-        channel (see `ctd_processing.process.sea_pressure`).
+        channel (see `ctd_processing.variables.catalog.SEA_PRESSURE`).
     settings : ProfileSettings
         Parameters forwarded to `profinder.find_profiles`.
         `settings.speed_threshold_direction` (not `settings.direction`)
@@ -85,12 +86,12 @@ def find_profiles(dataset: Dataset, settings: ProfileSettings) -> list[Profile]:
     ValueError
         If `dataset` has no `sea_pressure` channel.
     """
-    if "sea_pressure" not in dataset.channels:
+    if SEA_PRESSURE not in dataset.channels:
         raise ValueError(
             "Cannot find profiles: dataset has no sea_pressure channel."
         )
 
-    pressure = dataset.channels["sea_pressure"].data
+    pressure = dataset.channels[SEA_PRESSURE].data
 
     time_seconds = None
     if settings.apply_speed_threshold:

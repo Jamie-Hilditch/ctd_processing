@@ -14,11 +14,13 @@ from ctd_processing.config import (
     BinSettings,
     GeolocationSettings,
     ProcessSettings,
+    resolve_variable_settings,
 )
 from ctd_processing.process.channel import Channel
 from ctd_processing.process.dataset import Dataset
 from ctd_processing.process.save import profile_filename
 from ctd_processing.process.save_netcdf import write_netcdf
+from ctd_processing.variables.catalog import TEMPERATURE, Z
 
 runner = CliRunner()
 
@@ -27,6 +29,7 @@ _PROCESS_SETTINGS = ProcessSettings(
         reference_latitude=0.0, reference_longitude=0.0
     )
 )
+_VARIABLE_SETTINGS = resolve_variable_settings(_PROCESS_SETTINGS)
 
 
 def _write_profile(
@@ -52,13 +55,8 @@ def _write_profile(
     dataset.metadata.update(
         {"instrument_serial_number": serial, "source_file": source_file}
     )
-    dataset.add_channel(
-        "z", Channel(data=-np.linspace(0, 4, n), metadata={"units": "m"})
-    )
-    dataset.add_channel(
-        "sea_water_temperature",
-        Channel(data=np.linspace(10, 11, n), metadata={"units": "degree_C"}),
-    )
+    dataset.add_channel(Z, Channel(data=-np.linspace(0, 4, n)))
+    dataset.add_channel(TEMPERATURE, Channel(data=np.linspace(10, 11, n)))
     dataset.metadata.update(
         {
             "profile_start_time": time.data[0],
@@ -69,7 +67,7 @@ def _write_profile(
     )
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / profile_filename(dataset, index, "nc")
-    write_netcdf(dataset, path, _PROCESS_SETTINGS)
+    write_netcdf(dataset, path, _PROCESS_SETTINGS, _VARIABLE_SETTINGS)
     return path
 
 

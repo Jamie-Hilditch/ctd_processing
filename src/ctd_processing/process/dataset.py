@@ -7,6 +7,7 @@ import numpy as np
 import numpy.typing as npt
 
 from ctd_processing.process.channel import Channel
+from ctd_processing.variables.model import ChannelVariable
 
 __all__ = ["Dataset"]
 
@@ -37,10 +38,11 @@ class Dataset:
     history : list[str]
         Ordered log of processing steps applied to this dataset as a
         whole. Defaults to an empty list.
-    channels : dict[str, Channel]
+    channels : dict[ChannelVariable, Channel]
         Every channel in the dataset except `time` itself (see `time`),
-        keyed by name. Empty at construction; every entry is added via
-        `add_channel`. Not a constructor argument.
+        keyed by the raw or derived variable it holds (see
+        `ctd_processing.variables`). Empty at construction; every entry is
+        added via `add_channel`. Not a constructor argument.
     length : int
         Number of samples in the dataset, taken from `len(time.data)` at
         construction. Every channel added via `add_channel` must have
@@ -55,7 +57,9 @@ class Dataset:
     time: Channel
     metadata: dict[str, Any] = field(default_factory=dict)
     history: list[str] = field(default_factory=list)
-    channels: dict[str, Channel] = field(init=False, default_factory=dict)
+    channels: dict[ChannelVariable, Channel] = field(
+        init=False, default_factory=dict
+    )
     length: int = field(init=False, default=0)
 
     def __post_init__(self) -> None:
@@ -74,7 +78,7 @@ class Dataset:
             E.g. ``"Dataset(channels=['time', 'temperature'], length=3, ..."``.
         """
         return (
-            f"{type(self).__name__}(channels={['time', *self.channels]!r}, "
+            f"{type(self).__name__}(channels={self._channel_names()!r}, "
             f"length={self.length}, metadata={self.metadata!r}, "
             f"history={self.history!r})"
         )
@@ -88,11 +92,21 @@ class Dataset:
             E.g. ``"Dataset: 3 samples across 2 channel(s): time,
             temperature"``.
         """
-        names = ", ".join(["time", *self.channels])
+        names = ", ".join(self._channel_names())
         return (
             f"{type(self).__name__}: {self.length} samples across "
             f"{len(self.channels) + 1} channel(s): {names}"
         )
+
+    def _channel_names(self) -> list[str]:
+        """Name every channel, `time` first.
+
+        Returns
+        -------
+        list[str]
+            ``"time"`` followed by each channel variable's `name`.
+        """
+        return ["time", *(variable.name for variable in self.channels)]
 
     def record(self, description: str) -> None:
         """Append a processing step to `history`.
@@ -104,51 +118,42 @@ class Dataset:
         """
         self.history.append(description)
 
-    def add_channel(self, name: str, channel: Channel) -> None:
+    def add_channel(self, variable: ChannelVariable, channel: Channel) -> None:
         """Add a channel to the dataset. The primary way to add channels.
 
         Parameters
         ----------
-        name : str
-            The name to store `channel` under.
+        variable : ChannelVariable
+            The raw or derived variable `channel` holds; its key in
+            `channels`.
         channel : Channel
             The channel to add. Its data length must match `length`.
 
         Raises
         ------
         ValueError
-            If `name` is ``"time"`` (reserved for `Dataset.time`), if
-            `name` is already present in `channels`, or if `channel`'s
-            data length does not equal `length`.
+            If `variable` is already present in `channels`, or if
+            `channel`'s data length does not equal `length`.
         """
-        if name == "time":
+        if variable in self.channels:
             raise ValueError(
-                "'time' is reserved for Dataset.time; it cannot be used "
-                "as a channel name."
-            )
-        if name in self.channels:
-            raise ValueError(
-                f"Channel {name!r} is already present in this dataset."
+                f"Channel {variable.name!r} is already present in this dataset."
             )
         if len(channel.data) != self.length:
             raise ValueError(
-                f"Channel {name!r} has length {len(channel.data)}, "
+                f"Channel {variable.name!r} has length {len(channel.data)}, "
                 f"expected {self.length} to match this dataset."
             )
-        self.channels[name] = channel
-        self.record(f"added channel {name!r}")
+        self.channels[variable] = channel
+        self.record(f"added channel {variable.name!r}")
 
-    def remove_channel(self, name: str) -> Channel:
+    def remove_channel(self, variable: ChannelVariable) -> Channel:
         """Remove and return a channel from the dataset.
-
-        `"time"` is never a valid `name` here -- it was never added to
-        `channels` in the first place (see `Dataset.time`), so removing
-        it raises `KeyError` like any other absent name.
 
         Parameters
         ----------
-        name : str
-            The name of the channel to remove.
+        variable : ChannelVariable
+            The variable whose channel to remove.
 
         Returns
         -------
@@ -158,10 +163,10 @@ class Dataset:
         Raises
         ------
         KeyError
-            If `name` is not present in `channels`.
+            If `variable` is not present in `channels`.
         """
-        channel = self.channels.pop(name)
-        self.record(f"removed channel {name!r}")
+        channel = self.channels.pop(variable)
+        self.record(f"removed channel {variable.name!r}")
         return channel
 
     def subset(
@@ -201,6 +206,8 @@ class Dataset:
         new_dataset = Dataset(
             time=new_time, metadata=new_metadata, history=new_history
         )
-        for name, channel in self.channels.items():
-            new_dataset.channels[name] = channel.subset(indices, description)
+        for variable, channel in self.channels.items():
+            new_dataset.channels[variable] = channel.subset(
+                indices, description
+            )
         return new_dataset

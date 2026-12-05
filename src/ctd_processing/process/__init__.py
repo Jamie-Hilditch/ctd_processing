@@ -22,18 +22,21 @@ import xarray as xr
 
 from ctd_processing.config import (
     Settings,
-    resolve_despike_settings,
     resolve_process_settings,
+    resolve_variable_settings,
 )
 from ctd_processing.logging_utils import log_verbose
 from ctd_processing.process.build import build_dataset
 from ctd_processing.process.ct_lag import process_ct_lag
-from ctd_processing.process.derived_variables import compute_derived_variables
+from ctd_processing.process.derived_variables import compute_variables
 from ctd_processing.process.geolocation import attach_geolocation_to_profiles
 from ctd_processing.process.profiles import find_profiles, resolve_cast_slices
 from ctd_processing.process.raw_channels import process_raw_channels
 from ctd_processing.process.save import save_profile
-from ctd_processing.process.sea_pressure import compute_sea_pressure
+from ctd_processing.variables.catalog import (
+    ATMOSPHERIC_PRESSURE_REFERENCE,
+    SEA_PRESSURE,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -57,18 +60,20 @@ def process_deployment(
     `process_settings.start_time`/`end_time` can then bound `rsk.readdata`
     itself -- excluding samples outside that window from ever being read
     into memory at all, rather than reading everything and pruning
-    afterward. This is also what lets `process_settings.read_channels`
-    restrict which channels `build_dataset` extracts once the data is
-    read. It also resolves
-    `process_settings.despiking`/`process_settings.channels` into a flat,
-    per-channel mapping once
-    (see :func:`ctd_processing.config.resolve_despike_settings`), reused
-    for the rest of the deployment. It then builds the `Dataset` (see
+    afterward. It also resolves every variable name in the settings to
+    its catalog variable once (see
+    :func:`ctd_processing.config.resolve_variable_settings`), reused for
+    the rest of the deployment -- which is also what lets
+    `process_settings.read_channels` restrict which raw variables
+    `build_dataset` extracts once the data is read. It then builds the
+    `Dataset` from the catalogued raw variables (see
     `ctd_processing.process.build.build_dataset`), applies configured
-    raw-channel processing (`raw_channels`) and despiking to every
-    channel, ensures a `sea_pressure` channel exists (trusting one
-    already in the dataset by default, or recomputing it from
-    `absolute_pressure` if `atmospheric_pressure` is set), identifies
+    raw-channel processing (`raw_channels`) and despiking to every raw
+    channel, computes `sea_pressure` from `absolute_pressure` and
+    `process_settings.atmospheric_pressure` (recorded in the dataset's
+    metadata; see
+    :func:`ctd_processing.process.derived_variables.compute_variables`),
+    identifies
     turnaround cycles from it using `profiles` (both the downcast and
     upcast of every cycle, regardless of `profiles.direction` -- see
     :func:`ctd_processing.process.profiles.find_profiles`), and resolves
@@ -83,9 +88,10 @@ def process_deployment(
     `Dataset`, all of them attached with a position via
     :func:`ctd_processing.process.geolocation.attach_geolocation_to_profiles`,
     then passed *together* through
-    :func:`ctd_processing.process.derived_variables.compute_derived_variables`,
-    which computes and despikes TEOS-10 derived variables one quantity at a
-    time across every profile in the deployment -- despiking pools its
+    :func:`ctd_processing.process.derived_variables.compute_variables`,
+    which computes and despikes the configured derived variables (and only
+    the intermediates they need) one quantity at a time across every
+    profile in the deployment -- despiking pools its
     rejection-threshold fit across every cast, so it needs every profile's
     value for one quantity at once, not one profile fully processed before
     the next starts. Each processed profile is then written into a
@@ -148,18 +154,21 @@ def process_deployment(
             else None
         )
         rsk.readdata(t1, t2)
-    despike = resolve_despike_settings(process_settings)
+    variable_settings = resolve_variable_settings(process_settings)
     dataset = build_dataset(
         rsk,
         file,
         settings.project,
-        process_settings.read_channels,
+        variable_settings.read_channels,
         process_settings.start_time,
         process_settings.end_time,
     )
-    dataset = process_raw_channels(dataset, process_settings, despike)
-    dataset = compute_sea_pressure(
-        dataset, process_settings.atmospheric_pressure
+    dataset = process_raw_channels(dataset, variable_settings)
+    dataset.metadata[ATMOSPHERIC_PRESSURE_REFERENCE.name] = (
+        variable_settings.atmospheric_pressure
+    )
+    (dataset,) = compute_variables(
+        [dataset], [SEA_PRESSURE], variable_settings.despike
     )
     profiles = find_profiles(dataset, process_settings.profiles)
     logger.info("Identified %d profile(s) in %s", len(profiles), file)
@@ -191,8 +200,10 @@ def process_deployment(
         profile_datasets = attach_geolocation_to_profiles(
             profile_datasets, geolocation, external_dataset
         )
-        profile_datasets = compute_derived_variables(
-            profile_datasets, process_settings.derived_variables, despike
+        profile_datasets = compute_variables(
+            profile_datasets,
+            variable_settings.derived_outputs,
+            variable_settings.despike,
         )
 
         for index, profile_dataset in enumerate(profile_datasets):
@@ -202,6 +213,7 @@ def process_deployment(
                 index,
                 profiles_directory,
                 process_settings,
+                variable_settings,
             )
             profile_paths.append(path)
     finally:

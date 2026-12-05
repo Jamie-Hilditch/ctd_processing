@@ -11,6 +11,7 @@ combined result (`ctd_processing.bin.save`).
 
 import logging
 
+import numpy.typing as npt
 import xarray as xr
 
 from ctd_processing.bin.binning import (
@@ -18,7 +19,11 @@ from ctd_processing.bin.binning import (
     combine_binned_profiles,
     compute_bin_edges,
 )
-from ctd_processing.config import BinSettings
+from ctd_processing.config import (
+    BinSettings,
+    BinVariableSettings,
+    resolve_bin_variable_settings,
+)
 from ctd_processing.logging_utils import log_verbose
 from ctd_processing.process.dataset import Dataset
 
@@ -66,12 +71,45 @@ def _validate_same_deployment(profiles: list[Dataset]) -> None:
         )
 
 
+def _bin_channel_data(
+    dataset: Dataset, settings: BinVariableSettings
+) -> npt.NDArray:
+    """Return `dataset`'s data for the variable being binned by.
+
+    Parameters
+    ----------
+    dataset : Dataset
+        One profile.
+    settings : BinVariableSettings
+        Supplies the variable to bin by.
+
+    Returns
+    -------
+    numpy.typing.NDArray
+        That variable's channel data.
+
+    Raises
+    ------
+    ValueError
+        If `dataset` has no channel for that variable.
+    """
+    channel = dataset.channels.get(settings.channel)
+    if channel is None:
+        raise ValueError(
+            f"Cannot bin by {settings.channel.name!r}: dataset has no such "
+            "channel."
+        )
+    return channel.data
+
+
 def bin_deployment(
     profiles: list[Dataset], settings: BinSettings
 ) -> xr.Dataset:
     """Bin every profile of one deployment onto a common grid and combine.
 
-    Sorts `profiles` by their canonical start time, computes bin edges
+    Resolves `settings`' variable names to catalog variables once (see
+    `ctd_processing.config.resolve_bin_variable_settings`), sorts
+    `profiles` by their canonical start time, computes bin edges
     once from `settings` and every profile's `settings.channel` data (see
     `ctd_processing.bin.binning.compute_bin_edges`), bins each profile onto
     those edges (`ctd_processing.bin.binning.bin_profile`), and stacks the
@@ -95,24 +133,26 @@ def bin_deployment(
     ------
     ValueError
         If `profiles` is empty, spans more than one deployment (see
-        `_validate_same_deployment`), or if `settings.channel` is missing
-        from a profile (see
+        `_validate_same_deployment`), if `settings.channel` is not a
+        catalogued raw or derived variable, or if it is missing from a
+        profile (see
         `ctd_processing.bin.binning.bin_profile`).
     """
     _validate_same_deployment(profiles)
+    bin_settings = resolve_bin_variable_settings(settings)
     ordered = sorted(
         profiles, key=lambda dataset: dataset.metadata["profile_start_time"]
     )
 
     edges = compute_bin_edges(
-        [dataset.channels[settings.channel].data for dataset in ordered],
+        [_bin_channel_data(dataset, bin_settings) for dataset in ordered],
         settings,
     )
 
     total = len(ordered)
     binned = []
     for index, dataset in enumerate(ordered):
-        binned.append(bin_profile(dataset, settings, edges))
+        binned.append(bin_profile(dataset, bin_settings, edges))
         log_verbose(logger, "binned profile %d of %d", index + 1, total)
 
     combined = combine_binned_profiles(binned)

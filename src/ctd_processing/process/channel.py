@@ -49,9 +49,11 @@ class Channel:
     data : numpy.typing.NDArray[Any]
         The channel's data, as a 1D array.
     metadata : dict[str, Any]
-        Open, schema-less metadata describing this channel (e.g. `units`,
-        `standard_name`), populated incrementally as processing steps
-        learn more about the data. Defaults to an empty dict.
+        Open, schema-less metadata specific to this one channel (e.g.
+        `source_channel_name`). The variable's CF metadata (`units`,
+        `long_name`, `standard_name`) is not duplicated here: it belongs
+        to the variable the channel is stored under in `Dataset.channels`
+        (see `ctd_processing.variables`). Defaults to an empty dict.
     history : list[str]
         Ordered log of processing steps that have been applied to this
         channel, in the order they were applied. Defaults to an empty

@@ -1,37 +1,38 @@
-"""TEOS-10 derived variables, configured via `process.derived_variables`.
+"""Compute derived variables across a set of datasets, on demand.
 
-See `ctd_processing.config.DerivedVariablesSettings`. Applied to a
-deployment's already-geolocated profile `Dataset`s (see
-`ctd_processing.process.geolocation.attach_geolocation_to_profiles` and
-`ctd_processing.process.process_deployment`), since `absolute_salinity` and
-`z` need a position (`dataset.metadata["latitude"]`/`["longitude"]`) that is
-only attached once a profile has been extracted from the full deployment
-`Dataset` and geolocated.
+`compute_variables` computes the requested derived variables (see
+`ctd_processing.variables.catalog`) for every dataset passed to it, and
+only what they need: each output's dependencies are resolved through the
+catalog's dependency graph (see `ctd_processing.variables.model.resolve`),
+and an intermediate is computed only when an output depends on it and it
+is not already present as a channel. A channel that already exists -- e.g.
+`sea_pressure`, computed for the whole deployment before profiles are
+extracted -- is read rather than recomputed, so the `Dataset` itself acts
+as the cache.
 
-If `despike` (see `ctd_processing.config.resolve_despike_settings`) has an
-entry for a computed quantity's channel key, that quantity is despiked
-immediately after it's computed -- across every profile in the deployment
-at once, pooling the rejection-threshold fit across all of them (see
-`ctd_processing.process.despike.despike_arrays`) -- and before it's used
-any further. E.g. `practical_salinity` is despiked before it feeds
-`absolute_salinity`, which is itself despiked before it feeds
-`conservative_temperature`/`sigma0`/etc. This is why this module proceeds
-variable-by-variable across every profile (compute that variable for every
-profile, despike it, then move to the next variable), rather than
-profile-by-profile through every variable: a pooled fit needs every
-profile's value for one variable at the same time. It's also why every
-quantity below is computed unconditionally (even ones whose own output
-flag is disabled) rather than only inside its own `if settings.X:` block --
-despiking an intermediate needs to happen whether or not that intermediate
-is ever exposed as its own channel.
+It is called twice per deployment by
+`ctd_processing.process.process_deployment`: once on the full deployment
+`Dataset` for `sea_pressure` (needed to find profiles), and once on every
+extracted, geolocated profile for the configured derived outputs (see
+`ctd_processing.config.VariableSettings.derived_outputs`).
+
+If despike settings have an entry for a computed variable, it is despiked
+immediately after it is computed -- across every dataset at once, pooling
+the rejection-threshold fit across all of them (see
+`ctd_processing.process.despike.despike_arrays`) -- and before anything
+else uses it. E.g. `practical_salinity` is despiked before it feeds
+`absolute_salinity`. This is why the engine proceeds variable by variable
+across every dataset rather than dataset by dataset: a pooled fit needs
+every dataset's values for one variable at the same time.
 """
 
 import logging
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any
 
-import gsw
 import numpy.typing as npt
 
-from ctd_processing.config import DerivedVariablesSettings, DespikeSettings
+from ctd_processing.config import DespikeSettings
 from ctd_processing.logging_utils import log_verbose
 from ctd_processing.process.channel import Channel
 from ctd_processing.process.dataset import Dataset
@@ -39,564 +40,303 @@ from ctd_processing.process.despike import (
     describe_rejection_threshold,
     despike_arrays,
 )
+from ctd_processing.variables.model import (
+    ChannelVariable,
+    DerivedVariable,
+    MetadataVariable,
+    RawVariable,
+    Variable,
+    resolve,
+)
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["compute_derived_variables"]
-
-_REQUIRED_CHANNELS = (
-    "electrical_conductivity",
-    "temperature",
-    "sea_pressure",
-)
+__all__ = ["compute_variables"]
 
 
-def _add_channel(dataset: Dataset, name: str, channel: Channel) -> None:
-    """Add `channel` under `name`, overwriting any channel already there.
+def _has(dataset: Dataset, variable: Variable) -> bool:
+    """Whether `variable`'s value is present in `dataset`.
+
+    Parameters
+    ----------
+    dataset : Dataset
+        The dataset to inspect.
+    variable : Variable
+        The variable to look for.
+
+    Returns
+    -------
+    bool
+        For a `MetadataVariable`, whether `dataset.metadata` holds a
+        non-``None`` value under its name; otherwise whether
+        `dataset.channels` has a channel for it.
+    """
+    if isinstance(variable, MetadataVariable):
+        return dataset.metadata.get(variable.name) is not None
+    return variable in dataset.channels
+
+
+def _read(dataset: Dataset, variable: Variable) -> Any:
+    """Read `variable`'s value from `dataset`.
+
+    Parameters
+    ----------
+    dataset : Dataset
+        The dataset to read from. Must hold `variable` (see `_has`).
+    variable : Variable
+        The variable to read.
+
+    Returns
+    -------
+    Any
+        The scalar from `dataset.metadata` for a `MetadataVariable`;
+        the channel's data array for a raw or derived variable.
+
+    Raises
+    ------
+    TypeError
+        If `variable` is none of the three kinds of variable.
+    """
+    if isinstance(variable, MetadataVariable):
+        return dataset.metadata[variable.name]
+    if isinstance(variable, RawVariable | DerivedVariable):
+        return dataset.channels[variable].data
+    raise TypeError(f"Cannot read {variable!r}: unknown kind of variable.")
+
+
+def _check_inputs(
+    datasets: Sequence[Dataset],
+    inputs: Sequence[Variable],
+    outputs: Sequence[DerivedVariable],
+    available: Callable[[Variable], bool],
+) -> None:
+    """Raise if any dataset lacks a variable that must be read, not computed.
+
+    Parameters
+    ----------
+    datasets : Sequence[Dataset]
+        The datasets being processed.
+    inputs : Sequence[Variable]
+        The variables that will be read rather than computed.
+    outputs : Sequence[DerivedVariable]
+        The requested outputs, used to name which ones need a missing
+        input.
+    available : Callable[[Variable], bool]
+        The availability predicate passed to `resolve`.
+
+    Raises
+    ------
+    ValueError
+        If any dataset lacks one of `inputs`. The message names the
+        missing variable and every requested output that depends on it.
+    """
+    for variable in inputs:
+        if all(_has(dataset, variable) for dataset in datasets):
+            continue
+        needing = [
+            output.name
+            for output in outputs
+            if variable in resolve([output], available)
+        ]
+        where = (
+            f"dataset.metadata has no {variable.name}"
+            if isinstance(variable, MetadataVariable)
+            else f"dataset has no {variable.name} channel"
+        )
+        raise ValueError(f"Cannot compute {', '.join(needing)}: {where}.")
+
+
+def _maybe_despike(
+    datasets: Sequence[Dataset],
+    variable: DerivedVariable,
+    values: list[npt.NDArray[Any]],
+    despike: Mapping[ChannelVariable, DespikeSettings],
+) -> list[npt.NDArray[Any]]:
+    """Despike `values` (one array per dataset) if `variable` is configured.
+
+    Fits one rejection threshold pooled across every dataset (see
+    `ctd_processing.process.despike.despike_arrays`), then records/logs
+    each dataset's own outcome against that shared fit -- so each output
+    file is self-describing: it carries the full pooled-fit diagnostics
+    that produced its despiked data, not just its own replaced count.
+    The outcome is recorded on each `Dataset`, not on a channel, because
+    an intermediate that is not written out never gets a channel.
+
+    Parameters
+    ----------
+    datasets : Sequence[Dataset]
+        The datasets, in the same order as `values`. One is mutated (via
+        `Dataset.record`) only if its own replaced count is nonzero.
+    variable : DerivedVariable
+        The variable `values` holds.
+    values : list[numpy.typing.NDArray]
+        One array per dataset in `datasets`, same order.
+    despike : Mapping[ChannelVariable, DespikeSettings]
+        Resolved despike settings (see
+        `ctd_processing.config.VariableSettings.despike`).
+
+    Returns
+    -------
+    list[numpy.typing.NDArray]
+        `values` unchanged if `variable` has no entry in `despike`;
+        otherwise each dataset's despiked data, in the same order.
+    """
+    settings = despike.get(variable)
+    if settings is None:
+        return values
+    despiked, counts, result = despike_arrays(values, settings)
+    detail = describe_rejection_threshold(settings, result)
+    for dataset, count in zip(datasets, counts, strict=True):
+        description = f"despiked {variable.name}: {count} point(s) ({detail})"
+        if count:
+            dataset.record(description)
+        log_verbose(logger, description)
+    return despiked
+
+
+def _evaluate(
+    variable: DerivedVariable,
+    values: Mapping[Variable, list[Any]],
+    index: int,
+) -> npt.NDArray[Any]:
+    """Compute `variable` for one dataset from its dependencies' values.
+
+    Parameters
+    ----------
+    variable : DerivedVariable
+        The variable to compute.
+    values : Mapping[Variable, list[Any]]
+        Every already-evaluated variable's values, one per dataset. Must
+        hold every one of `variable.dependencies`.
+    index : int
+        Which dataset's values to use.
+
+    Returns
+    -------
+    numpy.typing.NDArray
+        ``variable.compute`` applied to that dataset's dependency values,
+        in `variable.dependencies` order.
+    """
+    arguments = [
+        values[dependency][index] for dependency in variable.dependencies
+    ]
+    return variable.compute(*arguments)
+
+
+def _add_channel(
+    dataset: Dataset, variable: DerivedVariable, channel: Channel
+) -> None:
+    """Add `channel` under `variable`, overwriting any channel already there.
 
     Parameters
     ----------
     dataset : Dataset
         The dataset to add `channel` to. Mutated in place.
-    name : str
-        The channel key to add `channel` under.
+    variable : DerivedVariable
+        The variable `channel` holds.
     channel : Channel
         The channel to add.
     """
-    if name in dataset.channels:
-        dataset.remove_channel(name)
-        log_verbose(logger, "removed existing %r channel", name)
-    dataset.add_channel(name, channel)
-    log_verbose(logger, "added channel %r", name)
+    if variable in dataset.channels:
+        dataset.remove_channel(variable)
+        log_verbose(logger, "removed existing %r channel", variable.name)
+    dataset.add_channel(variable, channel)
+    log_verbose(logger, "added channel %r", variable.name)
 
 
-def _maybe_despike_profiles(
-    profiles: list[Dataset],
-    key: str,
-    data_list: list[npt.NDArray],
-    despike: dict[str, DespikeSettings],
-) -> list[npt.NDArray]:
-    """Despike `data_list` (one array per profile) if `key` is in `despike`.
-
-    Fits one rejection threshold pooled across every profile in
-    `data_list` (see `ctd_processing.process.despike.despike_arrays`), then
-    records/logs each profile's own outcome against that shared fit -- so
-    every profile's own output file ends up self-describing: it carries
-    the full pooled-fit diagnostics that produced its despiked data, not
-    just its own replaced count.
-
-    There's no `Channel` object yet for a not-(currently)-output
-    intermediate like `practical_salinity` when
-    `settings.practical_salinity` is `False`, so despiking is recorded on
-    each profile `Dataset` itself rather than on a channel.
-
-    Parameters
-    ----------
-    profiles : list[Dataset]
-        One deployment's profile `Dataset`s, in the same order as
-        `data_list`. A profile is mutated (via `Dataset.record`) only if
-        its own replaced count is nonzero.
-    key : str
-        The channel key `data_list` will end up under (whether or not
-        it's actually added as its own channel).
-    data_list : list[numpy.typing.NDArray]
-        One array per profile in `profiles`, same order.
-    despike : dict[str, DespikeSettings]
-        Resolved despike settings, keyed by channel name (see
-        `ctd_processing.config.resolve_despike_settings`).
-
-    Returns
-    -------
-    list[numpy.typing.NDArray]
-        `data_list` unchanged if `key` has no entry in `despike`;
-        otherwise each profile's despiked data, in the same order.
-    """
-    settings = despike.get(key)
-    if settings is None:
-        return data_list
-    despiked, counts, result = despike_arrays(data_list, settings)
-    detail = describe_rejection_threshold(settings, result)
-    for profile, count in zip(profiles, counts, strict=True):
-        description = f"despiked {key}: {count} point(s) ({detail})"
-        if count:
-            profile.record(description)
-        log_verbose(logger, description)
-    return despiked
-
-
-def compute_derived_variables(
-    profiles: list[Dataset],
-    settings: DerivedVariablesSettings,
-    despike: dict[str, DespikeSettings] | None = None,
+def compute_variables(
+    datasets: list[Dataset],
+    outputs: Sequence[DerivedVariable],
+    despike: Mapping[ChannelVariable, DespikeSettings] | None = None,
 ) -> list[Dataset]:
-    """Compute and attach TEOS-10 derived variables to every profile.
+    """Compute `outputs` for every dataset, and only what they need.
 
-    Practical salinity, absolute salinity, and conservative temperature
-    are always computed internally, in that order, for every profile in
-    `profiles`, regardless of which `settings` fields are enabled, since
-    `settings.potential_density`, `settings.potential_temperature`,
-    `settings.sound_speed`, `settings.density`, and `settings.spiciness`
-    each depend on absolute salinity and/or conservative temperature. Each
-    enabled output is added to its profile via `Dataset.add_channel`,
-    overwriting (via `Dataset.remove_channel` first) any channel already
-    present under that key -- e.g. an instrument's own onboard-computed
-    `practical_salinity`/`absolute_salinity`/`density_anomaly`, since the
-    recomputed value here incorporates whatever upstream raw-channel/
-    CT-lag corrections were applied, which an onboard-computed value would
-    not.
+    Every variable in `outputs` is computed and added to each dataset as a
+    channel, overwriting any channel already present under it. Their
+    dependencies are resolved through the catalog's dependency graph: a
+    dependency already present in every dataset (a raw channel, a
+    metadata value, or a derived channel computed earlier) is read; a
+    derived dependency that is not present is computed as an intermediate
+    and, unless it is itself in `outputs`, never added as a channel.
+    Nothing outside `outputs`' dependencies is computed or required.
 
-    See the module docstring for how `despike` interacts with this: a
-    configured quantity is despiked immediately after it's computed for
-    every profile, pooling the rejection-threshold fit across all of
-    them, even if it's one of the always-computed intermediates whose own
-    output flag is disabled.
+    See the module docstring for how `despike` interacts with this.
 
     Parameters
     ----------
-    profiles : list[Dataset]
-        One deployment's already-geolocated profile `Dataset`s (each must
-        have `electrical_conductivity`, `temperature`, and `sea_pressure`
-        channels, and `latitude`/`longitude` in its `metadata` -- see
-        `ctd_processing.process.geolocation.attach_geolocation_to_profiles`).
-        Each is mutated in place.
-    settings : DerivedVariablesSettings
-        Which derived variables to attach.
-    despike : dict[str, DespikeSettings] or None, optional
-        Resolved despike settings, keyed by channel name (see
-        `ctd_processing.config.resolve_despike_settings`). Optional;
-        defaults to ``None``, meaning no quantity is despiked.
+    datasets : list[Dataset]
+        The datasets to compute for -- one deployment's profiles, or a
+        single full-deployment dataset. Each is mutated in place.
+    outputs : Sequence[DerivedVariable]
+        The derived variables to compute and add.
+    despike : Mapping[ChannelVariable, DespikeSettings] or None, optional
+        Resolved despike settings (see
+        `ctd_processing.config.VariableSettings.despike`). Optional;
+        defaults to ``None``, meaning nothing is despiked.
 
     Returns
     -------
     list[Dataset]
-        `profiles` itself (not a copy).
+        `datasets` itself (not a copy).
 
     Raises
     ------
     ValueError
-        If any profile in `profiles` is missing a required input channel,
-        or has no `latitude`/`longitude` in its metadata. Also raised if
-        `settings.oxygen_concentration` is enabled and any profile has no
-        `dissolved_oxygen_saturation` channel -- unlike every other field,
-        that one input isn't present on every dataset, so a missing
-        channel is an error here rather than a silent skip.
+        If any dataset lacks a raw channel, metadata value (e.g.
+        `latitude`, see
+        `ctd_processing.process.geolocation.attach_geolocation_to_profiles`),
+        or other input that a requested output needs. The message names
+        the missing input and the outputs that need it.
     """
     despike = despike or {}
+    outputs = tuple(dict.fromkeys(outputs))
+    if not outputs or not datasets:
+        return datasets
 
-    for profile in profiles:
-        for name in _REQUIRED_CHANNELS:
-            if name not in profile.channels:
-                raise ValueError(
-                    "Cannot compute derived variables: dataset has no "
-                    f"{name} channel."
-                )
-        if (
-            profile.metadata.get("latitude") is None
-            or profile.metadata.get("longitude") is None
-        ):
-            raise ValueError(
-                "Cannot compute derived variables: dataset.metadata has no "
-                "latitude/longitude (attach geolocation first)."
-            )
+    requested = set(outputs)
 
-    conductivity = [
-        p.channels["electrical_conductivity"].data for p in profiles
-    ]
-    temperature = [p.channels["temperature"].data for p in profiles]
-    sea_pressure = [p.channels["sea_pressure"].data for p in profiles]
-    latitude = [p.metadata["latitude"] for p in profiles]
-    longitude = [p.metadata["longitude"] for p in profiles]
+    def available(variable: Variable) -> bool:
+        if variable in requested:
+            return False
+        return all(_has(dataset, variable) for dataset in datasets)
 
-    practical_salinity = [
-        gsw.SP_from_C(c, t, sp)
-        for c, t, sp in zip(
-            conductivity, temperature, sea_pressure, strict=True
-        )
-    ]
-    practical_salinity = _maybe_despike_profiles(
-        profiles, "practical_salinity", practical_salinity, despike
-    )
-    absolute_salinity = [
-        gsw.SA_from_SP(sp_value, sp, lon, lat)
-        for sp_value, sp, lon, lat in zip(
-            practical_salinity, sea_pressure, longitude, latitude, strict=True
-        )
-    ]
-    absolute_salinity = _maybe_despike_profiles(
-        profiles, "absolute_salinity", absolute_salinity, despike
-    )
-    conservative_temperature = [
-        gsw.CT_from_t(sa, t, sp)
-        for sa, t, sp in zip(
-            absolute_salinity, temperature, sea_pressure, strict=True
-        )
-    ]
-    conservative_temperature = _maybe_despike_profiles(
-        profiles, "conservative_temperature", conservative_temperature, despike
+    plan = resolve(outputs, available)
+    computed = {
+        variable
+        for variable in plan
+        if isinstance(variable, DerivedVariable) and not available(variable)
+    }
+    _check_inputs(
+        datasets,
+        [variable for variable in plan if variable not in computed],
+        outputs,
+        available,
     )
 
-    added: list[str] = []
-
-    if settings.z:
-        z_data = _maybe_despike_profiles(
-            profiles,
-            "z",
-            [
-                gsw.z_from_p(sp, lat)
-                for sp, lat in zip(sea_pressure, latitude, strict=True)
-            ],
-            despike,
-        )
-        for profile, data in zip(profiles, z_data, strict=True):
-            _add_channel(
-                profile,
-                "z",
-                Channel(
-                    data=data,
-                    metadata={
-                        "units": "m",
-                        "long_name": "Height",
-                        "standard_name": "height",
-                    },
-                ),
+    values: dict[Variable, list[Any]] = {}
+    for variable in plan:
+        if isinstance(variable, DerivedVariable) and variable in computed:
+            computed_values = [
+                _evaluate(variable, values, index)
+                for index in range(len(datasets))
+            ]
+            values[variable] = _maybe_despike(
+                datasets, variable, computed_values, despike
             )
-        added.append("z")
+        else:
+            values[variable] = [
+                _read(dataset, variable) for dataset in datasets
+            ]
 
-    if settings.practical_salinity:
-        for profile, data in zip(profiles, practical_salinity, strict=True):
-            _add_channel(
-                profile,
-                "practical_salinity",
-                Channel(
-                    data=data,
-                    metadata={
-                        "units": "1e-3",
-                        "long_name": "Practical salinity",
-                        "standard_name": "sea_water_practical_salinity",
-                    },
-                ),
-            )
-        added.append("practical_salinity")
+    for output in outputs:
+        for dataset, data in zip(datasets, values[output], strict=True):
+            _add_channel(dataset, output, Channel(data=data))
 
-    if settings.absolute_salinity:
-        for profile, data in zip(profiles, absolute_salinity, strict=True):
-            _add_channel(
-                profile,
-                "absolute_salinity",
-                Channel(
-                    data=data,
-                    metadata={
-                        "units": "g kg-1",
-                        "long_name": "Absolute salinity",
-                        "standard_name": "sea_water_absolute_salinity",
-                    },
-                ),
-            )
-        added.append("absolute_salinity")
-
-    if settings.conservative_temperature:
-        for profile, data in zip(
-            profiles, conservative_temperature, strict=True
-        ):
-            _add_channel(
-                profile,
-                "conservative_temperature",
-                Channel(
-                    data=data,
-                    metadata={
-                        "units": "degree_C",
-                        "long_name": "Conservative temperature",
-                        "standard_name": "sea_water_conservative_temperature",
-                    },
-                ),
-            )
-        added.append("conservative_temperature")
-
-    if settings.potential_density:
-        density_anomaly_data = _maybe_despike_profiles(
-            profiles,
-            "density_anomaly",
-            [
-                gsw.sigma0(sa, ct)
-                for sa, ct in zip(
-                    absolute_salinity, conservative_temperature, strict=True
-                )
-            ],
-            despike,
-        )
-        for profile, data in zip(profiles, density_anomaly_data, strict=True):
-            _add_channel(
-                profile,
-                "density_anomaly",
-                Channel(
-                    data=data,
-                    metadata={
-                        "units": "kg m-3",
-                        "long_name": "Potential density anomaly (sigma0)",
-                        "standard_name": "sea_water_sigma_theta",
-                    },
-                ),
-            )
-        added.append("density_anomaly")
-
-    if settings.potential_temperature:
-        potential_temperature_data = _maybe_despike_profiles(
-            profiles,
-            "potential_temperature",
-            [
-                gsw.pt0_from_t(sa, t, sp)
-                for sa, t, sp in zip(
-                    absolute_salinity, temperature, sea_pressure, strict=True
-                )
-            ],
-            despike,
-        )
-        for profile, data in zip(
-            profiles, potential_temperature_data, strict=True
-        ):
-            _add_channel(
-                profile,
-                "potential_temperature",
-                Channel(
-                    data=data,
-                    metadata={
-                        "units": "degree_C",
-                        "long_name": "Potential temperature",
-                        "standard_name": "sea_water_potential_temperature",
-                    },
-                ),
-            )
-        added.append("potential_temperature")
-
-    if settings.sound_speed:
-        sound_speed_data = _maybe_despike_profiles(
-            profiles,
-            "speed_of_sound",
-            [
-                gsw.sound_speed(sa, ct, sp)
-                for sa, ct, sp in zip(
-                    absolute_salinity,
-                    conservative_temperature,
-                    sea_pressure,
-                    strict=True,
-                )
-            ],
-            despike,
-        )
-        for profile, data in zip(profiles, sound_speed_data, strict=True):
-            _add_channel(
-                profile,
-                "speed_of_sound",
-                Channel(
-                    data=data,
-                    metadata={
-                        "units": "m s-1",
-                        "long_name": "Speed of sound in sea water",
-                        "standard_name": "speed_of_sound_in_sea_water",
-                    },
-                ),
-            )
-        added.append("speed_of_sound")
-
-    if settings.density:
-        density_data = _maybe_despike_profiles(
-            profiles,
-            "sea_water_density",
-            [
-                gsw.rho(sa, ct, sp)
-                for sa, ct, sp in zip(
-                    absolute_salinity,
-                    conservative_temperature,
-                    sea_pressure,
-                    strict=True,
-                )
-            ],
-            despike,
-        )
-        for profile, data in zip(profiles, density_data, strict=True):
-            _add_channel(
-                profile,
-                "sea_water_density",
-                Channel(
-                    data=data,
-                    metadata={
-                        "units": "kg m-3",
-                        "long_name": "In-situ density",
-                        "standard_name": "sea_water_density",
-                    },
-                ),
-            )
-        added.append("sea_water_density")
-
-    if settings.spiciness:
-        spiciness_data = _maybe_despike_profiles(
-            profiles,
-            "spiciness",
-            [
-                gsw.spiciness0(sa, ct)
-                for sa, ct in zip(
-                    absolute_salinity, conservative_temperature, strict=True
-                )
-            ],
-            despike,
-        )
-        for profile, data in zip(profiles, spiciness_data, strict=True):
-            _add_channel(
-                profile,
-                "spiciness",
-                Channel(
-                    data=data,
-                    metadata={
-                        "units": "kg m-3",
-                        "long_name": "Spiciness (referenced to 0 dbar)",
-                    },
-                ),
-            )
-        added.append("spiciness")
-
-    if settings.freezing_point:
-        freezing_point_data = _maybe_despike_profiles(
-            profiles,
-            "freezing_point",
-            [
-                gsw.CT_freezing(sa, sp, 0)
-                for sa, sp in zip(absolute_salinity, sea_pressure, strict=True)
-            ],
-            despike,
-        )
-        for profile, data in zip(profiles, freezing_point_data, strict=True):
-            _add_channel(
-                profile,
-                "freezing_point",
-                Channel(
-                    data=data,
-                    metadata={
-                        "units": "degree_C",
-                        "long_name": (
-                            "Freezing point (conservative temperature)"
-                        ),
-                    },
-                ),
-            )
-        added.append("freezing_point")
-
-    if settings.thermal_expansion:
-        thermal_expansion_data = _maybe_despike_profiles(
-            profiles,
-            "thermal_expansion_coefficient",
-            [
-                gsw.alpha(sa, ct, sp)
-                for sa, ct, sp in zip(
-                    absolute_salinity,
-                    conservative_temperature,
-                    sea_pressure,
-                    strict=True,
-                )
-            ],
-            despike,
-        )
-        for profile, data in zip(profiles, thermal_expansion_data, strict=True):
-            _add_channel(
-                profile,
-                "thermal_expansion_coefficient",
-                Channel(
-                    data=data,
-                    metadata={
-                        "units": "K-1",
-                        "long_name": "Thermal expansion coefficient",
-                    },
-                ),
-            )
-        added.append("thermal_expansion_coefficient")
-
-    if settings.haline_contraction:
-        haline_contraction_data = _maybe_despike_profiles(
-            profiles,
-            "haline_contraction_coefficient",
-            [
-                gsw.beta(sa, ct, sp)
-                for sa, ct, sp in zip(
-                    absolute_salinity,
-                    conservative_temperature,
-                    sea_pressure,
-                    strict=True,
-                )
-            ],
-            despike,
-        )
-        for profile, data in zip(
-            profiles, haline_contraction_data, strict=True
-        ):
-            _add_channel(
-                profile,
-                "haline_contraction_coefficient",
-                Channel(
-                    data=data,
-                    metadata={
-                        "units": "kg g-1",
-                        "long_name": "Haline contraction coefficient",
-                    },
-                ),
-            )
-        added.append("haline_contraction_coefficient")
-
-    if settings.oxygen_concentration:
-        for profile in profiles:
-            if "dissolved_oxygen_saturation" not in profile.channels:
-                raise ValueError(
-                    "Cannot compute oxygen_concentration: dataset has no "
-                    "dissolved_oxygen_saturation channel."
-                )
-        saturation = [
-            p.channels["dissolved_oxygen_saturation"].data for p in profiles
-        ]
-        solubility = [
-            gsw.O2sol(sa, ct, sp, lon, lat)
-            for sa, ct, sp, lon, lat in zip(
-                absolute_salinity,
-                conservative_temperature,
-                sea_pressure,
-                longitude,
-                latitude,
-                strict=True,
-            )
-        ]
-        oxygen_concentration_data = _maybe_despike_profiles(
-            profiles,
-            "oxygen_concentration_from_saturation",
-            [
-                sol * (sat / 100.0)
-                for sol, sat in zip(solubility, saturation, strict=True)
-            ],
-            despike,
-        )
-        for profile, data in zip(
-            profiles, oxygen_concentration_data, strict=True
-        ):
-            _add_channel(
-                profile,
-                "oxygen_concentration_from_saturation",
-                Channel(
-                    data=data,
-                    metadata={
-                        "units": "umol kg-1",
-                        "long_name": (
-                            "Dissolved oxygen concentration "
-                            "(derived from saturation)"
-                        ),
-                        "standard_name": (
-                            "mole_concentration_of_dissolved_molecular_oxygen_"
-                            "in_sea_water"
-                        ),
-                    },
-                ),
-            )
-        added.append("oxygen_concentration_from_saturation")
-
-    if added:
-        description = f"computed derived variables: {', '.join(added)}"
-        for profile in profiles:
-            profile.record(description)
-        log_verbose(logger, description)
-
-    return profiles
+    description = (
+        "computed derived variables: "
+        f"{', '.join(output.name for output in outputs)}"
+    )
+    for dataset in datasets:
+        dataset.record(description)
+    log_verbose(logger, description)
+    return datasets

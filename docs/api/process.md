@@ -18,7 +18,7 @@ for a narrative walkthrough of how these modules fit together.
 
 ::: ctd_processing.process.build
 
-::: ctd_processing.process.cf_channels
+::: ctd_processing.process.file_variables
 
 ## Raw channel corrections and despiking
 
@@ -28,9 +28,7 @@ for a narrative walkthrough of how these modules fit together.
 
 ::: ctd_processing.process._shift
 
-## Sea pressure, profiles, and CT lag
-
-::: ctd_processing.process.sea_pressure
+## Profiles and CT lag
 
 ::: ctd_processing.process.profiles
 

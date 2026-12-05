@@ -2,18 +2,17 @@
 
 import datetime
 import logging
+from collections.abc import Sequence
 from pathlib import Path
 
 import pyrsktools
 
 from ctd_processing.config import ProjectSettings
 from ctd_processing.logging_utils import log_verbose
-from ctd_processing.process.cf_channels import (
-    cf_metadata_for_longname,
-    channel_key_for_longname,
-)
 from ctd_processing.process.channel import Channel
 from ctd_processing.process.dataset import Dataset
+from ctd_processing.variables.catalog import RAW_VARIABLES
+from ctd_processing.variables.model import RawVariable
 
 logger = logging.getLogger(__name__)
 
@@ -47,17 +46,21 @@ def build_dataset(
     rsk: pyrsktools.RSK,
     file: Path,
     project: ProjectSettings,
-    read_channels: list[str] | None = None,
+    read_channels: Sequence[RawVariable] = (),
     start_time: datetime.datetime | None = None,
     end_time: datetime.datetime | None = None,
 ) -> Dataset:
     """Build a `Dataset` from an opened, read `pyrsktools.RSK`.
 
-    Every channel in `rsk.channels` is added under
-    `ctd_processing.process.cf_channels.channel_key_for_longname`'s result
-    for it -- a short, stable identifier, deliberately not the (often
-    long and qualifier-laden) CF `standard_name`, which is still recorded
-    in the channel's own `metadata` when known.
+    Only channels that are catalogued raw variables are read (see
+    `ctd_processing.variables.catalog.RAW_VARIABLES`): each is matched by
+    its pyrsktools ``longName`` and added under its `RawVariable`. Every
+    other channel -- a quantity RBR's Ruskin software or pyrsktools
+    derived and stored in the file (e.g. salinity, sea pressure, depth),
+    or a sensor not yet in the catalog -- is skipped, with one INFO log
+    naming them. The file's units for each channel are checked against the
+    raw variable's accepted spellings, since the variable's CF metadata
+    states the units its data is in.
 
     Parameters
     ----------
@@ -71,14 +74,11 @@ def build_dataset(
         provenance.
     project : ProjectSettings
         Project metadata to attach to the returned Dataset.
-    read_channels : list[str] or None, optional
-        Restrict extraction to exactly these RBR channel names -- the
-        raw `pyrsktools.datatypes.Channel.longName` values the data is
-        actually saved under on the instrument (e.g. ``"temperature"``,
-        ``"conductivity"``), not `channel_key_for_longname`'s derived
-        key (see `ctd_processing.config.ProcessSettings.read_channels`).
-        Optional; if ``None`` or empty (the default), every channel with
-        data present in this schedule is extracted, as before.
+    read_channels : Sequence[RawVariable], optional
+        Restrict extraction to exactly these raw variables (see
+        `ctd_processing.config.ProcessSettings.read_channels`). Optional;
+        if empty (the default), every catalogued raw variable with data
+        present in this schedule is extracted.
     start_time, end_time : datetime.datetime or None, optional
         The bounds (see `ctd_processing.config.ProcessSettings.start_time`/
         `end_time`) `rsk`'s `readdata` was actually called with, if any --
@@ -91,18 +91,18 @@ def build_dataset(
     -------
     Dataset
         A Dataset whose `time` channel is `rsk.data["timestamp"]`, with
-        every measured/derived channel pyrsktools reports (restricted to
-        `read_channels`, if given) added under its
-        `channel_key_for_longname` key (see above), and `metadata`
+        every catalogued raw variable present (restricted to
+        `read_channels`, if given) added as a channel, and `metadata`
         populated with deployment/instrument provenance.
 
     Raises
     ------
     ValueError
         If `rsk.instrument`, `rsk.epoch`, or `rsk.deployment` is ``None``
-        (i.e. `rsk` was not opened and read first), or if `read_channels`
-        names a channel not found among `rsk.channels` with data present
-        in this schedule.
+        (i.e. `rsk` was not opened and read first), if `read_channels`
+        names a raw variable not found among `rsk.channels` with data
+        present in this schedule, or if a raw variable's channel is
+        recorded in units its `RawVariable.source_units` does not accept.
     """
     if rsk.instrument is None or rsk.epoch is None or rsk.deployment is None:
         raise ValueError(
@@ -131,7 +131,8 @@ def build_dataset(
     log_verbose(logger, "read from %s", file)
 
     requested = set(read_channels) if read_channels else None
-    found: set[str] = set()
+    found: set[RawVariable] = set()
+    skipped: list[str] = []
 
     data_field_names = rsk.data.dtype.names or ()
     for rsk_channel in rsk.channels:
@@ -142,45 +143,44 @@ def build_dataset(
             )
             continue
 
-        if requested is not None and rsk_channel.longName not in requested:
+        variable = RAW_VARIABLES.get(rsk_channel.longName)
+        if variable is None:
+            skipped.append(rsk_channel.longName)
             continue
-        found.add(rsk_channel.longName)
+        if requested is not None and variable not in requested:
+            continue
+        found.add(variable)
 
-        cf = cf_metadata_for_longname(rsk_channel.longName)
-        storage_key = channel_key_for_longname(rsk_channel.longName)
-        if storage_key in dataset.channels:
-            logger.warning(
-                "Channel name %r already used in this dataset; adding "
-                "channel %r under its own name instead.",
-                storage_key,
-                rsk_channel.longName,
+        units = {rsk_channel.units, rsk_channel.unitsPlainText}
+        if not units & variable.source_units:
+            raise ValueError(
+                f"Channel {rsk_channel.longName!r} in {file} is recorded in "
+                f"units {rsk_channel.unitsPlainText or rsk_channel.units!r}, "
+                f"but {variable.name!r} expects one of "
+                f"{sorted(variable.source_units)!r}."
             )
-            storage_key = rsk_channel.longName
-        if cf.standard_name is None:
-            logger.info(
-                "No CF standard_name for channel %r.", rsk_channel.longName
-            )
-
-        metadata = {
-            "units": rsk_channel.unitsPlainText or rsk_channel.units,
-            "long_name": cf.long_name,
-            "source_channel_name": rsk_channel.longName,
-        }
-        if cf.standard_name is not None:
-            metadata["standard_name"] = cf.standard_name
 
         channel = Channel(
-            data=rsk.data[rsk_channel.longName], metadata=metadata
+            data=rsk.data[rsk_channel.longName],
+            metadata={"source_channel_name": rsk_channel.longName},
         )
-        dataset.add_channel(storage_key, channel)
-        log_verbose(logger, "added channel %r", storage_key)
+        dataset.add_channel(variable, channel)
+        log_verbose(logger, "added channel %r", variable.name)
+
+    if skipped:
+        logger.info(
+            "Not reading %d channel(s) that are not catalogued raw "
+            "variables: %s",
+            len(skipped),
+            ", ".join(skipped),
+        )
 
     if requested is not None:
         missing = requested - found
         if missing:
             raise ValueError(
-                f"read_channels requested channel(s) not found in {file}: "
-                f"{sorted(missing)!r}."
+                f"read_channels requested variable(s) not found in {file}: "
+                f"{sorted(variable.name for variable in missing)!r}."
             )
 
     return dataset

@@ -15,10 +15,15 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from ctd_processing.config import ProcessSettings, resolve_output_dtype
+from ctd_processing.config import ProcessSettings, VariableSettings
 from ctd_processing.logging_utils import log_verbose
 from ctd_processing.process.channel import Channel
 from ctd_processing.process.dataset import Dataset
+from ctd_processing.process.file_variables import (
+    channel_metadata_from_attrs,
+    channel_variable_for_name,
+)
+from ctd_processing.variables.model import ChannelVariable
 
 logger = logging.getLogger(__name__)
 
@@ -26,19 +31,24 @@ __all__ = ["read_parquet", "write_parquet"]
 
 
 def write_parquet(
-    dataset: Dataset, path: Path, process_settings: ProcessSettings
+    dataset: Dataset,
+    path: Path,
+    process_settings: ProcessSettings,
+    variable_settings: VariableSettings,
 ) -> Path:
     """Write `dataset` to `path` as a zstd-compressed Parquet file.
 
     `dataset.time` plus every channel in `dataset.channels` each become
-    one Parquet column, with its `Channel.metadata`/`history` JSON-encoded
-    into that column's field metadata. `dataset.metadata`/`history` are
+    one Parquet column, named after its catalog variable, with its
+    attributes -- the variable's CF metadata plus its `Channel.metadata`
+    -- and `Channel.history` JSON-encoded into that column's field
+    metadata. `dataset.metadata`/`history` are
     JSON-encoded into schema (file)-level metadata the same way (using
     ``default=str`` for the one non-JSON-safe value this package
     produces -- `datetime`-like deployment timestamps -- an accepted,
     documented lossy conversion: the text is recoverable, the original
     type is not). Every floating-point column is cast to its resolved
-    output dtype (see `ctd_processing.config.resolve_output_dtype`)
+    output dtype (see `ctd_processing.config.VariableSettings.output_dtype`)
     before being written. Every column is compressed per
     `process_settings.parquet_compression` (see
     `ctd_processing.config.ParquetCompressionSettings`); float columns
@@ -55,8 +65,9 @@ def write_parquet(
         File to write to. Its parent directory is created if it does not
         already exist.
     process_settings : ProcessSettings
-        Supplies `output_dtype`/`channels` for
-        `ctd_processing.config.resolve_output_dtype`.
+        Supplies `parquet_compression`.
+    variable_settings : VariableSettings
+        Supplies each channel's output dtype.
 
     Returns
     -------
@@ -68,17 +79,24 @@ def write_parquet(
     fields = []
     arrays = []
     float_columns = []
-    channels_to_write = {"time": dataset.time, **dataset.channels}
-    for name, channel in channels_to_write.items():
+    columns: list[tuple[ChannelVariable | None, Channel]] = [
+        (None, dataset.time),
+        *dataset.channels.items(),
+    ]
+    for variable, channel in columns:
+        name = "time" if variable is None else variable.name
         data = channel.data
-        if np.issubdtype(data.dtype, np.floating):
-            dtype = resolve_output_dtype(process_settings, name)
+        if variable is not None and np.issubdtype(data.dtype, np.floating):
+            dtype = variable_settings.output_dtype(variable)
             data = data.astype(dtype, copy=False)
             float_columns.append(name)
         array = pa.array(data)
         arrays.append(array)
+        metadata = dict(channel.metadata)
+        if variable is not None:
+            metadata = variable.cf_metadata.to_attrs() | metadata
         field_metadata = {
-            b"metadata": json.dumps(channel.metadata).encode(),
+            b"metadata": json.dumps(metadata).encode(),
             b"history": json.dumps(channel.history).encode(),
         }
         fields.append(pa.field(name, array.type, metadata=field_metadata))
@@ -112,9 +130,13 @@ def read_parquet(path: Path) -> Dataset:
     """Read a `Dataset` back from a Parquet file written by `write_parquet`.
 
     Reverses `write_parquet`: the ``time`` column becomes `Dataset.time`,
-    every other column becomes a `Channel` keyed by its column name, and
-    each column's/the schema's JSON-encoded metadata becomes that
-    `Channel`'s/the `Dataset`'s `metadata` and `history`. Channels are
+    every other column becomes a `Channel` keyed by the catalog variable
+    of that name (see
+    `ctd_processing.process.file_variables.channel_variable_for_name`; a
+    name that is not a catalogued raw or derived variable is skipped with a
+    warning), and each column's/the schema's JSON-encoded metadata becomes
+    that `Channel`'s/the `Dataset`'s `metadata` and `history`, minus the
+    CF attributes that come from the variable itself. Channels are
     attached directly to `Dataset.channels`, bypassing
     `Dataset.add_channel`, so that loading a file does not itself inject
     extra "added channel" entries into `history` beyond what
@@ -162,7 +184,12 @@ def read_parquet(path: Path) -> Dataset:
     for name in schema.names:
         if name == "time":
             continue
-        dataset.channels[name] = _channel(name)
+        variable = channel_variable_for_name(name, path)
+        if variable is None:
+            continue
+        channel = _channel(name)
+        channel.metadata = channel_metadata_from_attrs(channel.metadata)
+        dataset.channels[variable] = channel
 
     log_verbose(logger, "read parquet profile file: %s", path)
     return dataset

@@ -1,6 +1,7 @@
 """Tests for ctd_processing.bin.binning."""
 
 import logging
+from typing import Any
 
 import numpy as np
 import pytest
@@ -10,9 +11,14 @@ from ctd_processing.bin.binning import (
     combine_binned_profiles,
     compute_bin_edges,
 )
-from ctd_processing.config import BinSettings
+from ctd_processing.config import (
+    BinSettings,
+    BinVariableSettings,
+    resolve_bin_variable_settings,
+)
 from ctd_processing.process.channel import Channel
 from ctd_processing.process.dataset import Dataset
+from ctd_processing.variables.catalog import TEMPERATURE, Z
 
 
 def _profile(
@@ -35,28 +41,8 @@ def _profile(
     dataset.metadata.update(
         {"instrument_serial_number": serial, "source_file": source_file}
     )
-    dataset.add_channel(
-        "z",
-        Channel(
-            data=z,
-            metadata={
-                "units": "m",
-                "long_name": "Height",
-                "standard_name": "height",
-            },
-        ),
-    )
-    dataset.add_channel(
-        "sea_water_temperature",
-        Channel(
-            data=temperature,
-            metadata={
-                "units": "degree_C",
-                "long_name": "Sea water temperature",
-                "standard_name": "sea_water_temperature",
-            },
-        ),
-    )
+    dataset.add_channel(Z, Channel(data=z))
+    dataset.add_channel(TEMPERATURE, Channel(data=temperature))
     dataset.metadata.update(
         {
             "profile_start_time": time.data[0],
@@ -69,6 +55,22 @@ def _profile(
     if extra_history is not None:
         dataset.record(extra_history)
     return dataset
+
+
+def _bin_settings(**kwargs: Any) -> BinVariableSettings:
+    """Resolve `BinSettings(**kwargs)` to the settings `bin_profile` takes.
+
+    Parameters
+    ----------
+    **kwargs : Any
+        Passed to `ctd_processing.config.BinSettings`.
+
+    Returns
+    -------
+    BinVariableSettings
+        The resolved, catalog-variable-keyed bin settings.
+    """
+    return resolve_bin_variable_settings(BinSettings(**kwargs))
 
 
 class TestComputeBinEdges:
@@ -150,7 +152,7 @@ class TestBinProfile:
         with pytest.raises(ValueError, match="sea_pressure"):
             bin_profile(
                 dataset,
-                BinSettings(channel="sea_pressure"),
+                _bin_settings(channel="sea_pressure"),
                 np.array([0.0, -5.0]),
             )
 
@@ -162,13 +164,13 @@ class TestBinProfile:
         edges = np.array([0.0, -0.5, -1.0, -1.5])
 
         result = bin_profile(
-            dataset, BinSettings(channel="z", method="mean"), edges
+            dataset, _bin_settings(channel="z", method="mean"), edges
         )
 
         # Bins are always presented in ascending numeric order regardless
         # of the configured edges' direction (see bin_profile's docstring),
         # so centers -1.25/-0.75/-0.25 come out in that order.
-        temp = result["sea_water_temperature"].squeeze("profile")
+        temp = result["temperature"].squeeze("profile")
         np.testing.assert_allclose(temp.values, [np.nan, 20.0, 11.0])
 
     def test_excludes_bin_channel_from_data_variables(self) -> None:
@@ -178,24 +180,41 @@ class TestBinProfile:
         )
 
         result = bin_profile(
-            dataset, BinSettings(channel="z"), np.array([0.0, -0.5, -1.0])
+            dataset, _bin_settings(channel="z"), np.array([0.0, -0.5, -1.0])
         )
 
         assert "z" not in result.data_vars
         assert "z" in result.coords
 
-    def test_bin_coordinate_reuses_channel_metadata(self) -> None:
-        """The bin coordinate's attrs come from the binned channel."""
+    def test_bin_coordinate_uses_catalog_metadata(self) -> None:
+        """The bin coordinate's attrs come from its catalog variable."""
         dataset = _profile(
             np.array([-0.1, -0.6]), np.array([1.0, 2.0]), start="2026-01-01"
         )
 
         result = bin_profile(
-            dataset, BinSettings(channel="z"), np.array([0.0, -0.5, -1.0])
+            dataset, _bin_settings(channel="z"), np.array([0.0, -0.5, -1.0])
         )
 
         assert result["z"].attrs["standard_name"] == "height"
+        assert result["z"].attrs["long_name"] == "Height"
         assert result["z"].attrs["units"] == "m"
+        assert "history" not in result["z"].attrs
+
+    def test_data_variable_attrs_come_from_catalog(self) -> None:
+        """Reduced data variables carry their catalog CF attrs."""
+        dataset = _profile(
+            np.array([-0.1, -0.6]), np.array([1.0, 2.0]), start="2026-01-01"
+        )
+
+        result = bin_profile(
+            dataset, _bin_settings(channel="z"), np.array([0.0, -0.5, -1.0])
+        )
+
+        attrs = result["temperature"].attrs
+        assert attrs["units"] == "degree_C"
+        assert attrs["long_name"] == "Sea water temperature"
+        assert attrs["standard_name"] == "sea_water_temperature"
 
     def test_profile_metadata_becomes_coordinates(self) -> None:
         """time/latitude/longitude become scalar (profile-dim) coordinates."""
@@ -208,7 +227,7 @@ class TestBinProfile:
         )
 
         result = bin_profile(
-            dataset, BinSettings(channel="z"), np.array([0.0, -0.5, -1.0])
+            dataset, _bin_settings(channel="z"), np.array([0.0, -0.5, -1.0])
         )
 
         assert result["time"].values.item() == np.datetime64(
@@ -216,7 +235,16 @@ class TestBinProfile:
         )
         assert result["latitude"].item() == 12.5
         assert result["longitude"].item() == -45.0
-        assert result["latitude"].attrs["standard_name"] == "latitude"
+        assert result["latitude"].attrs == {
+            "units": "degrees_north",
+            "long_name": "Latitude",
+            "standard_name": "latitude",
+        }
+        assert result["longitude"].attrs == {
+            "units": "degrees_east",
+            "long_name": "Longitude",
+            "standard_name": "longitude",
+        }
 
     def test_parses_stringified_time_metadata(self) -> None:
         """profile_start_time/profile_end_time stored as str parse back.
@@ -233,7 +261,7 @@ class TestBinProfile:
         dataset.metadata["profile_end_time"] = "2026-01-01T00:00:01"
 
         result = bin_profile(
-            dataset, BinSettings(channel="z"), np.array([0.0, -0.5, -1.0])
+            dataset, _bin_settings(channel="z"), np.array([0.0, -0.5, -1.0])
         )
 
         assert result["time"].dtype.kind == "M"
@@ -249,7 +277,7 @@ class TestBinProfile:
         )
 
         result = bin_profile(
-            dataset, BinSettings(channel="z"), np.array([0.0, -0.5, -1.0])
+            dataset, _bin_settings(channel="z"), np.array([0.0, -0.5, -1.0])
         )
 
         assert result.attrs["instrument_serial_number"] == 208532
@@ -268,17 +296,17 @@ class TestBinProfile:
         temperature = np.array([10.0, 1000.0, 10.0])
         dataset = _profile(z, temperature, start="2026-01-01")
         edges = np.array([0.0, -1.0])
-        settings = BinSettings(
+        settings = _bin_settings(
             channel="z",
             method="mean",
             channels={
-                "sea_water_temperature": {"method": "median"},
+                "temperature": {"method": "median"},
             },
         )
 
         result = bin_profile(dataset, settings, edges)
 
-        temp = result["sea_water_temperature"].squeeze(("profile", "z")).item()
+        temp = result["temperature"].squeeze(("profile", "z")).item()
         assert temp == pytest.approx(10.0)
 
 
@@ -292,21 +320,21 @@ class TestCombineBinnedProfiles:
             _profile(
                 np.array([-0.1, -0.6]), np.array([1.0, 2.0]), start="2026-01-01"
             ),
-            BinSettings(channel="z"),
+            _bin_settings(channel="z"),
             edges,
         )
         p2 = bin_profile(
             _profile(
                 np.array([-0.1, -0.6]), np.array([3.0, 4.0]), start="2026-01-02"
             ),
-            BinSettings(channel="z"),
+            _bin_settings(channel="z"),
             edges,
         )
 
         combined = combine_binned_profiles([p1, p2])
 
         assert combined.sizes["profile"] == 2
-        assert combined["sea_water_temperature"].dims == ("profile", "z")
+        assert combined["temperature"].dims == ("profile", "z")
 
     def test_identical_coordinates_still_stack_along_profile(self) -> None:
         """latitude/longitude stay profile-indexed even if values coincide.
@@ -324,7 +352,7 @@ class TestCombineBinnedProfiles:
                 latitude=45.0,
                 longitude=-125.0,
             ),
-            BinSettings(channel="z"),
+            _bin_settings(channel="z"),
             edges,
         )
         p2 = bin_profile(
@@ -335,7 +363,7 @@ class TestCombineBinnedProfiles:
                 latitude=45.0,
                 longitude=-125.0,
             ),
-            BinSettings(channel="z"),
+            _bin_settings(channel="z"),
             edges,
         )
 
@@ -355,7 +383,7 @@ class TestCombineBinnedProfiles:
             _profile(
                 np.array([-0.1, -0.6]), np.array([1.0, 2.0]), start="2026-01-01"
             ),
-            BinSettings(channel="z"),
+            _bin_settings(channel="z"),
             edges,
         )
         p2 = bin_profile(
@@ -365,7 +393,7 @@ class TestCombineBinnedProfiles:
                 start="2026-01-02",
                 extra_history="an extra step",
             ),
-            BinSettings(channel="z"),
+            _bin_settings(channel="z"),
             edges,
         )
 
@@ -382,14 +410,14 @@ class TestCombineBinnedProfiles:
             _profile(
                 np.array([-0.1, -0.6]), np.array([1.0, 2.0]), start="2026-01-01"
             ),
-            BinSettings(channel="z"),
+            _bin_settings(channel="z"),
             edges,
         )
         p2 = bin_profile(
             _profile(
                 np.array([-0.1, -0.6]), np.array([3.0, 4.0]), start="2026-01-02"
             ),
-            BinSettings(channel="z"),
+            _bin_settings(channel="z"),
             edges,
         )
 

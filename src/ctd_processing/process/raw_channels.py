@@ -12,14 +12,15 @@ import numpy.typing as npt
 
 from ctd_processing.config import (
     DespikeSettings,
-    ProcessSettings,
     RawChannelSettings,
+    VariableSettings,
 )
 from ctd_processing.logging_utils import log_verbose
 from ctd_processing.process._shift import shift_inplace
 from ctd_processing.process.channel import Channel
 from ctd_processing.process.dataset import Dataset
 from ctd_processing.process.despike import despike_channel
+from ctd_processing.variables.model import RawVariable
 
 logger = logging.getLogger(__name__)
 
@@ -239,44 +240,43 @@ def process_raw_channel(
 
 
 def process_raw_channels(
-    dataset: Dataset,
-    settings: ProcessSettings,
-    despike: dict[str, DespikeSettings] | None = None,
+    dataset: Dataset, variable_settings: VariableSettings
 ) -> Dataset:
     """Apply configured per-channel processing to every raw channel.
 
-    Looks up each channel's `RawChannelSettings` by its name in
-    `dataset.channels` (the same key `settings.raw_channels` is keyed
-    by); a channel with no matching entry uses `RawChannelSettings()`
-    defaults. `time` is never in `dataset.channels` (see `Dataset.time`),
-    so it's never processed here.
+    Looks up each raw channel's `RawChannelSettings` and despike settings
+    by its variable (see
+    `ctd_processing.config.VariableSettings.raw_channel_settings` and
+    `ctd_processing.config.VariableSettings.despike`); a channel with no
+    entry uses `RawChannelSettings()` defaults and is not despiked. Only
+    raw channels are processed: `time` is never in `dataset.channels` (see
+    `Dataset.time`), and derived channels are processed when they are
+    computed (see `ctd_processing.process.derived_variables`).
 
-    This function only depends on `Dataset`/`ProcessSettings`, not on how
+    This function only depends on `Dataset`/`VariableSettings`, not on how
     `dataset` was built -- it can run at any point after the dataset
     exists, independent of `pyrsktools`.
 
     Parameters
     ----------
     dataset : Dataset
-        The dataset to process. Every channel in `dataset.channels` is
-        mutated in place via `process_raw_channel`.
-    settings : ProcessSettings
-        Settings providing `raw_channels`.
-    despike : dict[str, DespikeSettings] or None, optional
-        Resolved despike settings, keyed by channel name (see
-        `ctd_processing.config.resolve_despike_settings`). A channel with
-        no matching entry is not despiked. Optional; defaults to
-        ``None``, meaning no channel is despiked.
+        The dataset to process. Every raw channel in `dataset.channels`
+        is mutated in place via `process_raw_channel`.
+    variable_settings : VariableSettings
+        Supplies each raw variable's `RawChannelSettings` and despike
+        settings.
 
     Returns
     -------
     Dataset
         `dataset` itself (not a copy).
     """
-    despike = despike or {}
-    for name, channel in dataset.channels.items():
-        raw_channel_settings = settings.raw_channels.get(
-            name, RawChannelSettings()
+    for variable, channel in dataset.channels.items():
+        if not isinstance(variable, RawVariable):
+            continue
+        process_raw_channel(
+            channel,
+            variable_settings.raw_channel_settings(variable),
+            variable_settings.despike.get(variable),
         )
-        process_raw_channel(channel, raw_channel_settings, despike.get(name))
     return dataset

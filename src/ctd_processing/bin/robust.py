@@ -2,8 +2,8 @@
 
 See `ctd_processing.config.BinSettings`/`ctd_processing.config.BinMethod`
 for the configurable per-channel bin-averaging method, and
-`ctd_processing.config.resolve_bin_method` for resolving one channel's
-effective method and settings. `reduce_bin` is the single entry point
+`ctd_processing.config.resolve_bin_variable_settings` for resolving each
+channel's effective method and settings. `reduce_bin` is the single entry point
 `ctd_processing.bin.binning.bin_profile` calls once per channel, per bin.
 
 Every reducer here operates on a finite-only 1-D array and returns a
@@ -253,7 +253,7 @@ def reduce_bin(
 
     The dispatcher `ctd_processing.bin.binning.bin_profile` calls once
     per channel, per bin, after resolving that channel's method and
-    settings via `ctd_processing.config.resolve_bin_method`.
+    settings via `ctd_processing.config.resolve_bin_variable_settings`.
 
     Parameters
     ----------

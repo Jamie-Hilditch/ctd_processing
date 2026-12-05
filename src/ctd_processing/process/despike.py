@@ -1,7 +1,7 @@
 """Despiking, configured via `process.despiking` and `process.channels`.
 
 See `ctd_processing.config.DespikeSettings` and
-`ctd_processing.config.resolve_despike_settings`. Smooths a channel with a
+`ctd_processing.config.resolve_variable_settings`. Smooths a channel with a
 rolling median filter to get a "reference" series, forms the residual
 against it, and flags points whose residual magnitude exceeds a rejection
 threshold -- resolved per `DespikeSettings.rejection_method` -- replacing

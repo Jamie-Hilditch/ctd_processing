@@ -6,7 +6,12 @@ import numpy as np
 import pytest
 
 import ctd_processing.process.save as save_module
-from ctd_processing.config import GeolocationSettings, ProcessSettings
+from ctd_processing.config import (
+    GeolocationSettings,
+    ProcessSettings,
+    VariableSettings,
+    resolve_variable_settings,
+)
 from ctd_processing.process.channel import Channel
 from ctd_processing.process.dataset import Dataset
 from ctd_processing.process.save import (
@@ -14,6 +19,7 @@ from ctd_processing.process.save import (
     profile_filename,
     save_profile,
 )
+from ctd_processing.variables.catalog import TEMPERATURE
 
 _GEOLOCATION = GeolocationSettings(
     reference_latitude=0.0, reference_longitude=0.0
@@ -42,11 +48,8 @@ def _dataset(n: int = 10) -> Dataset:
         }
     )
     dataset.add_channel(
-        "sea_water_temperature",
-        Channel(
-            data=np.linspace(10.0, 12.0, n),
-            metadata={"units": "degree_C", "long_name": "Temperature"},
-        ),
+        TEMPERATURE,
+        Channel(data=np.linspace(10.0, 12.0, n)),
     )
     return dataset
 
@@ -85,15 +88,25 @@ def _stub_writers(monkeypatch: pytest.MonkeyPatch) -> dict:
     calls: dict = {"netcdf": [], "parquet": []}
 
     def fake_write_netcdf(
-        dataset: Dataset, path: Path, process_settings: ProcessSettings
+        dataset: Dataset,
+        path: Path,
+        process_settings: ProcessSettings,
+        variable_settings: VariableSettings,
     ) -> Path:
-        calls["netcdf"].append((dataset, path, process_settings))
+        calls["netcdf"].append(
+            (dataset, path, process_settings, variable_settings)
+        )
         return path
 
     def fake_write_parquet(
-        dataset: Dataset, path: Path, process_settings: ProcessSettings
+        dataset: Dataset,
+        path: Path,
+        process_settings: ProcessSettings,
+        variable_settings: VariableSettings,
     ) -> Path:
-        calls["parquet"].append((dataset, path, process_settings))
+        calls["parquet"].append(
+            (dataset, path, process_settings, variable_settings)
+        )
         return path
 
     monkeypatch.setattr(save_module, "write_netcdf", fake_write_netcdf)
@@ -110,7 +123,12 @@ def test_save_profile_dispatches_to_parquet_writer(
     profile_dataset = dataset.subset(slice(0, 5), "test subset")
 
     path = save_profile(
-        dataset, profile_dataset, 0, tmp_path, _PARQUET_SETTINGS
+        dataset,
+        profile_dataset,
+        0,
+        tmp_path,
+        _PARQUET_SETTINGS,
+        resolve_variable_settings(_PARQUET_SETTINGS),
     )
 
     assert len(calls["parquet"]) == 1
@@ -126,7 +144,14 @@ def test_save_profile_dispatches_to_netcdf_writer(
     dataset = _dataset(10)
     profile_dataset = dataset.subset(slice(0, 5), "test subset")
 
-    path = save_profile(dataset, profile_dataset, 0, tmp_path, _NETCDF_SETTINGS)
+    path = save_profile(
+        dataset,
+        profile_dataset,
+        0,
+        tmp_path,
+        _NETCDF_SETTINGS,
+        resolve_variable_settings(_NETCDF_SETTINGS),
+    )
 
     assert len(calls["netcdf"]) == 1
     assert not calls["parquet"]
@@ -141,10 +166,40 @@ def test_save_profile_passes_profile_dataset_to_writer(
     dataset = _dataset(10)
     profile_dataset = dataset.subset(slice(0, 5), "test subset")
 
-    save_profile(dataset, profile_dataset, 0, tmp_path, _PARQUET_SETTINGS)
+    save_profile(
+        dataset,
+        profile_dataset,
+        0,
+        tmp_path,
+        _PARQUET_SETTINGS,
+        resolve_variable_settings(_PARQUET_SETTINGS),
+    )
 
-    written_dataset, _, _ = calls["parquet"][0]
+    written_dataset, _, _, _ = calls["parquet"][0]
     assert written_dataset is profile_dataset
+
+
+def test_save_profile_passes_variable_settings_to_writer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The writer receives the given VariableSettings unchanged."""
+    calls = _stub_writers(monkeypatch)
+    dataset = _dataset(10)
+    profile_dataset = dataset.subset(slice(0, 5), "test subset")
+    variable_settings = resolve_variable_settings(_NETCDF_SETTINGS)
+
+    save_profile(
+        dataset,
+        profile_dataset,
+        0,
+        tmp_path,
+        _NETCDF_SETTINGS,
+        variable_settings,
+    )
+
+    _, _, written_process, written_variables = calls["netcdf"][0]
+    assert written_process is _NETCDF_SETTINGS
+    assert written_variables is variable_settings
 
 
 def test_save_profile_creates_missing_directory(
@@ -157,7 +212,12 @@ def test_save_profile_creates_missing_directory(
     directory = tmp_path / "profiles" / "nested"
 
     path = save_profile(
-        dataset, profile_dataset, 0, directory, _PARQUET_SETTINGS
+        dataset,
+        profile_dataset,
+        0,
+        directory,
+        _PARQUET_SETTINGS,
+        resolve_variable_settings(_PARQUET_SETTINGS),
     )
 
     assert path.parent.is_dir()
@@ -172,7 +232,12 @@ def test_save_profile_writes_into_deployment_stem_subdirectory(
     profile_dataset = dataset.subset(slice(0, 5), "test subset")
 
     path = save_profile(
-        dataset, profile_dataset, 0, tmp_path, _PARQUET_SETTINGS
+        dataset,
+        profile_dataset,
+        0,
+        tmp_path,
+        _PARQUET_SETTINGS,
+        resolve_variable_settings(_PARQUET_SETTINGS),
     )
 
     assert path.parent == tmp_path / "243188_20260809_0304"

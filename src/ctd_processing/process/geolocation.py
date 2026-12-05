@@ -16,6 +16,7 @@ import xarray as xr
 from ctd_processing.config import GeolocationSettings
 from ctd_processing.logging_utils import log_verbose
 from ctd_processing.process.dataset import Dataset
+from ctd_processing.variables.catalog import LATITUDE, LONGITUDE
 
 logger = logging.getLogger(__name__)
 
@@ -128,8 +129,8 @@ def attach_geolocation(
         longitude = settings.reference_longitude
         source = "reference position"
 
-    dataset.metadata["latitude"] = latitude
-    dataset.metadata["longitude"] = longitude
+    dataset.metadata[LATITUDE.name] = latitude
+    dataset.metadata[LONGITUDE.name] = longitude
     dataset.metadata["position_source"] = source
 
     description = f"attached position ({source})"

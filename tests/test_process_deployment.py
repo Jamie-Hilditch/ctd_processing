@@ -23,6 +23,7 @@ from ctd_processing.config import (
     PathsSettings,
     ProcessSettings,
     Settings,
+    resolve_variable_settings,
 )
 from ctd_processing.logging_utils import VERBOSE
 from ctd_processing.process import process_deployment
@@ -30,6 +31,11 @@ from ctd_processing.process.channel import Channel
 from ctd_processing.process.dataset import Dataset
 from ctd_processing.process.profiles import Profile
 from ctd_processing.process.save import load_profile
+from ctd_processing.variables.catalog import (
+    ABSOLUTE_PRESSURE,
+    OXYGEN_CONCENTRATION_FROM_SATURATION,
+    SEA_PRESSURE,
+)
 
 _GEOLOCATION = GeolocationSettings(
     reference_latitude=0.0, reference_longitude=0.0
@@ -136,27 +142,33 @@ def test_process_deployment_applies_raw_channel_processing(
 
 
 @pytest.mark.requires_example_data
-def test_process_deployment_reuses_logged_sea_pressure(
-    tmp_path: Path,
-    example_rsk_path: Path,
-    caplog: pytest.LogCaptureFixture,
+def test_process_deployment_recomputes_sea_pressure(
+    tmp_path: Path, example_rsk_path: Path
 ) -> None:
-    """process_deployment's compute_sea_pressure step runs against real data.
+    """sea_pressure is absolute_pressure minus the atmospheric pressure.
 
-    The example file already logs a sea_pressure channel directly
-    (verified via `build_dataset`), and default settings leave
-    `atmospheric_pressure` unset, so `compute_sea_pressure` should trust
-    that channel as-is rather than recompute it -- proving that step ran
-    against real data.
+    The example file also logs its own sea_pressure channel, but that is
+    never read (it is not a catalogued raw variable): sea_pressure is
+    always recomputed from absolute_pressure and
+    `ProcessSettings.atmospheric_pressure` (default ``10.1325`` dbar),
+    and the value used is recorded in the output's metadata.
     """
-    caplog.set_level(logging.INFO, logger="ctd_processing.process.sea_pressure")
+    profiles_directory = tmp_path / "profiles"
 
     process_deployment(
-        example_rsk_path, tmp_path / "profiles", _settings(tmp_path)
+        example_rsk_path, profiles_directory, _settings(tmp_path)
     )
 
-    messages = [record.getMessage() for record in caplog.records]
-    assert any("sea_pressure channel already present" in m for m in messages)
+    written_files = sorted(profiles_directory.rglob("*.parquet"))
+    assert written_files
+    profile_dataset = load_profile(written_files[0])
+    assert profile_dataset.metadata["atmospheric_pressure"] == 10.1325
+    np.testing.assert_allclose(
+        profile_dataset.channels[SEA_PRESSURE].data,
+        profile_dataset.channels[ABSOLUTE_PRESSURE].data - 10.1325,
+        rtol=0,
+        atol=1e-3,
+    )
 
 
 @pytest.mark.requires_example_data
@@ -198,16 +210,14 @@ def test_process_deployment_handles_fluorometer_instrument(
 ) -> None:
     """process_deployment handles a second instrument with no sea_pressure.
 
-    This instrument has no onboard sea_pressure channel, so
-    atmospheric_pressure must be configured for compute_sea_pressure to
-    derive one from absolute_pressure -- otherwise the pipeline would
-    raise. How many profiles (if any) this deployment actually contains
-    is not assumed ahead of time.
+    This instrument has no onboard sea_pressure channel; sea_pressure is
+    derived from absolute_pressure and the default atmospheric pressure.
+    How many profiles (if any) this deployment actually contains is not
+    assumed ahead of time.
     """
     caplog.set_level(logging.INFO, logger="ctd_processing.process")
     profiles_directory = tmp_path / "profiles"
     settings = _settings(tmp_path)
-    settings.process.atmospheric_pressure = 10.1325
 
     process_deployment(
         example_rsk_path_fluorometer, profiles_directory, settings
@@ -227,14 +237,14 @@ def test_process_deployment_handles_oxygen_instrument(
 ) -> None:
     """process_deployment handles a third instrument, carrying real oxygen data.
 
-    This instrument also has no onboard sea_pressure channel, so
-    atmospheric_pressure must be configured. How many profiles (if any)
-    this deployment actually contains is not assumed ahead of time.
+    This instrument also has no onboard sea_pressure channel, so this
+    proves sea_pressure is derived without any configuration. How many
+    profiles (if any) this deployment actually contains is not assumed
+    ahead of time.
     """
     caplog.set_level(logging.INFO, logger="ctd_processing.process")
     profiles_directory = tmp_path / "profiles"
     settings = _settings(tmp_path)
-    settings.process.atmospheric_pressure = 10.1325
 
     process_deployment(example_rsk_path_oxygen, profiles_directory, settings)
 
@@ -253,27 +263,30 @@ def test_process_deployment_computes_oxygen_concentration_from_saturation(
 
     Reads a written profile back and confirms the real
     dissolved_oxygen_saturation channel on this instrument was used to
-    derive an oxygen_concentration_from_saturation channel.
+    derive an oxygen_concentration_from_saturation channel, written with
+    its catalog CF metadata.
     """
     profiles_directory = tmp_path / "profiles"
     settings = _settings(tmp_path)
-    settings.process.atmospheric_pressure = 10.1325
+    settings.process.profile_format = "netcdf"
     settings.process.derived_variables = DerivedVariablesSettings(
         oxygen_concentration=True
     )
 
     process_deployment(example_rsk_path_oxygen, profiles_directory, settings)
 
-    written_files = list(profiles_directory.rglob("*.parquet"))
+    written_files = sorted(profiles_directory.rglob("*.nc"))
     assert written_files
     profile_dataset = load_profile(written_files[0])
+    oxygen = profile_dataset.channels[OXYGEN_CONCENTRATION_FROM_SATURATION]
+    assert np.isfinite(oxygen.data).any()
 
-    oxygen = profile_dataset.channels["oxygen_concentration_from_saturation"]
+    with xr.open_dataset(written_files[0], engine="h5netcdf") as ds:
+        attrs = ds["oxygen_concentration_from_saturation"].attrs
     assert (
-        oxygen.metadata["standard_name"]
+        attrs["standard_name"]
         == "mole_concentration_of_dissolved_molecular_oxygen_in_sea_water"
     )
-    assert np.isfinite(oxygen.data).any()
 
 
 @pytest.mark.requires_example_data
@@ -349,17 +362,50 @@ class _FakeRSK:
         self._readdata_calls.append((t1, t2))
 
 
+def _fake_save_profile(
+    dataset: object,
+    profile_dataset: object,
+    index: int,
+    directory: Path,
+    process_settings: ProcessSettings,
+    variable_settings: object,
+) -> Path:
+    """Stand in for `save_profile`, returning a path without writing."""
+    return directory / f"profile_{index}.{process_settings.profile_format}"
+
+
+def _profile_compute_variables_spy(
+    calls: list[list[Dataset]],
+):
+    """Build a `compute_variables` fake recording only per-profile calls.
+
+    The deployment-wide sea_pressure call is passed through untouched;
+    every other call appends its datasets to `calls`.
+    """
+
+    def fake_compute_variables(datasets, outputs, despike=None):
+        if list(outputs) != [SEA_PRESSURE]:
+            calls.append(datasets)
+        return datasets
+
+    return fake_compute_variables
+
+
 def _stub_pipeline(monkeypatch: pytest.MonkeyPatch, serial_number: str) -> dict:
     """Stub pyrsktools.RSK/build_dataset/... so no real .rsk file is needed.
 
     Returns a dict that `captured["process_settings"]` is filled with once
-    `process_deployment` calls the (stubbed) `process_raw_channels`, and
-    `captured["readdata_calls"]` with every `(t1, t2)` pair the fake RSK's
-    `readdata` was called with, so tests can inspect exactly which resolved
-    `ProcessSettings` reached it. `find_profiles` returns an empty list by
-    default, so the profile loop itself never executes -- tests that need
-    it to should override `find_profiles`/`build_dataset` after calling
-    this.
+    `process_deployment` resolves its variable settings (the real
+    `resolve_variable_settings` still runs), `captured["variable_settings"]`
+    with what the (stubbed) `process_raw_channels` received,
+    `captured["atmospheric_pressure"]` with the dataset's
+    ``atmospheric_pressure`` metadata when `compute_variables` is first
+    called (for sea_pressure), and `captured["readdata_calls"]` with every
+    `(t1, t2)` pair the fake RSK's `readdata` was called with, so tests
+    can inspect exactly which resolved settings reached each step.
+    `find_profiles` returns an empty list by default, so the profile loop
+    itself never executes -- tests that need it to should override
+    `find_profiles`/`build_dataset` after calling this.
     """
     captured: dict = {"readdata_calls": []}
 
@@ -380,17 +426,33 @@ def _stub_pipeline(monkeypatch: pytest.MonkeyPatch, serial_number: str) -> dict:
 
     monkeypatch.setattr(process_module, "build_dataset", fake_build_dataset)
 
-    def fake_process_raw_channels(dataset, settings, despike=None):
-        captured["process_settings"] = settings
+    def spy_resolve_variable_settings(process_settings):
+        captured["process_settings"] = process_settings
+        return resolve_variable_settings(process_settings)
+
+    monkeypatch.setattr(
+        process_module,
+        "resolve_variable_settings",
+        spy_resolve_variable_settings,
+    )
+
+    def fake_process_raw_channels(dataset, variable_settings):
+        captured["variable_settings"] = variable_settings
         return dataset
 
     monkeypatch.setattr(
         process_module, "process_raw_channels", fake_process_raw_channels
     )
+
+    def fake_compute_variables(datasets, outputs, despike=None):
+        if list(outputs) == [SEA_PRESSURE]:
+            captured["atmospheric_pressure"] = datasets[0].metadata[
+                "atmospheric_pressure"
+            ]
+        return datasets
+
     monkeypatch.setattr(
-        process_module,
-        "compute_sea_pressure",
-        lambda dataset, atmospheric_pressure: dataset,
+        process_module, "compute_variables", fake_compute_variables
     )
     monkeypatch.setattr(
         process_module, "find_profiles", lambda dataset, settings: []
@@ -405,18 +467,7 @@ def _stub_pipeline(monkeypatch: pytest.MonkeyPatch, serial_number: str) -> dict:
         "attach_geolocation_to_profiles",
         lambda profiles, geolocation, external_dataset: profiles,
     )
-    monkeypatch.setattr(
-        process_module,
-        "compute_derived_variables",
-        lambda profiles, derived_variables, despike=None: profiles,
-    )
-    monkeypatch.setattr(
-        process_module,
-        "save_profile",
-        lambda dataset, profile_dataset, index, directory, format: (
-            directory / f"profile_{index}.{format}"
-        ),
-    )
+    monkeypatch.setattr(process_module, "save_profile", _fake_save_profile)
 
     return captured
 
@@ -467,6 +518,8 @@ def test_process_deployment_applies_instrument_override(
     )
 
     assert captured["process_settings"].atmospheric_pressure == 10.1
+    assert captured["variable_settings"].atmospheric_pressure == 10.1
+    assert captured["atmospheric_pressure"] == 10.1
 
 
 def test_process_deployment_deployment_override_wins_over_instrument(
@@ -493,6 +546,7 @@ def test_process_deployment_deployment_override_wins_over_instrument(
     )
 
     assert captured["process_settings"].atmospheric_pressure == 10.5
+    assert captured["atmospheric_pressure"] == 10.5
 
 
 def test_process_deployment_applies_ct_lag_override(
@@ -637,25 +691,17 @@ def test_process_deployment_calls_derived_variables_then_save_per_profile(
     derived_variables_calls: list[list[Dataset]] = []
     save_profile_calls: list[tuple] = []
 
-    def fake_compute_derived_variables(
-        profile_datasets, derived_variables, despike=None
-    ):
-        derived_variables_calls.append(profile_datasets)
-        return profile_datasets
+    monkeypatch.setattr(
+        process_module,
+        "compute_variables",
+        _profile_compute_variables_spy(derived_variables_calls),
+    )
 
-    monkeypatch.setattr(
-        process_module,
-        "compute_derived_variables",
-        fake_compute_derived_variables,
-    )
-    monkeypatch.setattr(
-        process_module,
-        "save_profile",
-        lambda deployment_dataset, pd, index, directory, format: (
-            save_profile_calls.append((pd, index)),
-            directory / f"p{index}.{format}",
-        )[1],
-    )
+    def fake_save_profile(*args):
+        save_profile_calls.append((args[1], args[2]))
+        return _fake_save_profile(*args)
+
+    monkeypatch.setattr(process_module, "save_profile", fake_save_profile)
 
     process_deployment(
         tmp_path / "rsk" / "243188_20260809_0304.rsk",
@@ -694,23 +740,10 @@ def test_process_deployment_direction_both_splits_into_two_profiles(
 
     derived_variables_calls: list[list[Dataset]] = []
 
-    def fake_compute_derived_variables(
-        profile_datasets, derived_variables, despike=None
-    ):
-        derived_variables_calls.append(profile_datasets)
-        return profile_datasets
-
     monkeypatch.setattr(
         process_module,
-        "compute_derived_variables",
-        fake_compute_derived_variables,
-    )
-    monkeypatch.setattr(
-        process_module,
-        "save_profile",
-        lambda deployment_dataset, pd, index, directory, format: (
-            directory / f"p{index}.{format}"
-        ),
+        "compute_variables",
+        _profile_compute_variables_spy(derived_variables_calls),
     )
 
     settings = _settings(tmp_path)
@@ -786,14 +819,6 @@ def test_process_deployment_opens_external_geolocation_dataset_once(
         "find_profiles",
         lambda dataset, settings: _two_profiles(10),
     )
-    monkeypatch.setattr(
-        process_module,
-        "save_profile",
-        lambda deployment_dataset, pd, index, directory, format: (
-            directory / f"p{index}"
-        ),
-    )
-
     open_calls: list = []
     close_calls: list = []
 
@@ -825,7 +850,7 @@ def test_process_deployment_opens_external_geolocation_dataset_once(
 def test_process_deployment_attaches_geolocation_before_derived_variables(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """process_deployment geolocates every profile before deriving variables."""
+    """sea_pressure, then geolocation, then the per-profile derived outputs."""
     _stub_pipeline(monkeypatch, serial_number="208532")
     dataset = _real_deployment_dataset(10)
 
@@ -849,11 +874,10 @@ def test_process_deployment_attaches_geolocation_before_derived_variables(
         calls.append("attach_geolocation_to_profiles")
         return profiles
 
-    def fake_compute_derived_variables(
-        profiles, derived_variables, despike=None
-    ):
-        calls.append("compute_derived_variables")
-        return profiles
+    def fake_compute_variables(datasets, outputs, despike=None):
+        names = ",".join(output.name for output in outputs)
+        calls.append(f"compute_variables[{names}]")
+        return datasets
 
     monkeypatch.setattr(
         process_module,
@@ -861,16 +885,7 @@ def test_process_deployment_attaches_geolocation_before_derived_variables(
         fake_attach_geolocation_to_profiles,
     )
     monkeypatch.setattr(
-        process_module,
-        "compute_derived_variables",
-        fake_compute_derived_variables,
-    )
-    monkeypatch.setattr(
-        process_module,
-        "save_profile",
-        lambda deployment_dataset, pd, index, directory, format: (
-            directory / f"p{index}"
-        ),
+        process_module, "compute_variables", fake_compute_variables
     )
 
     process_deployment(
@@ -879,7 +894,15 @@ def test_process_deployment_attaches_geolocation_before_derived_variables(
         _settings(tmp_path),
     )
 
+    settings = _settings(tmp_path)
+    derived_names = ",".join(
+        output.name
+        for output in resolve_variable_settings(
+            settings.process
+        ).derived_outputs
+    )
     assert calls == [
+        "compute_variables[sea_pressure]",
         "attach_geolocation_to_profiles",
-        "compute_derived_variables",
+        f"compute_variables[{derived_names}]",
     ]

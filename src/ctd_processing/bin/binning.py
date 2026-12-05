@@ -5,7 +5,7 @@ already-extracted, already-processed profile `Dataset` (see
 `ctd_processing.process.process_deployment`) along one of its channels
 (`BinSettings.channel`), reducing every other channel within each bin per
 `BinSettings.method`/`BinSettings.channels` (see
-`ctd_processing.config.resolve_bin_method` and
+`ctd_processing.config.resolve_bin_variable_settings` and
 `ctd_processing.bin.robust`); `combine_binned_profiles` stacks the
 resulting per-profile `xarray.Dataset` objects into one combined dataset
 along a new ``profile`` dimension. See `ctd_processing.bin.bin_deployment`
@@ -21,8 +21,9 @@ import xarray as xr
 
 from ctd_processing.bin.robust import reduce_bin
 from ctd_processing.cf_attrs import channel_attrs, sanitize_attr
-from ctd_processing.config import BinSettings, resolve_bin_method
+from ctd_processing.config import BinSettings, BinVariableSettings
 from ctd_processing.process.dataset import Dataset
+from ctd_processing.variables.catalog import LATITUDE, LONGITUDE
 
 logger = logging.getLogger(__name__)
 
@@ -36,8 +37,8 @@ __all__ = ["bin_profile", "combine_binned_profiles", "compute_bin_edges"]
 _PROFILE_METADATA_KEYS = (
     "profile_start_time",
     "profile_end_time",
-    "latitude",
-    "longitude",
+    LATITUDE.name,
+    LONGITUDE.name,
 )
 
 # Of `_PROFILE_METADATA_KEYS`, the ones that are timestamps rather than
@@ -141,17 +142,17 @@ def compute_bin_edges(
 
 
 def bin_profile(
-    dataset: Dataset, settings: BinSettings, edges: npt.NDArray
+    dataset: Dataset, settings: BinVariableSettings, edges: npt.NDArray
 ) -> xr.Dataset:
     """Bin one profile's channels onto `edges`, reducing within each bin.
 
     Every channel except `settings.channel` itself is grouped (NaN-aware)
     within each bin via `xarray.DataArray.groupby_bins`, then reduced with
     that channel's resolved bin-averaging method (see
-    `ctd_processing.config.resolve_bin_method`, `ctd_processing.bin.robust`)
-    -- `settings.method` by default, or that channel's override in
-    `settings.channels` -- producing a data variable along a dimension
-    named after `settings.channel`, whose coordinate is that bin's center.
+    `ctd_processing.config.BinVariableSettings.method`,
+    `ctd_processing.bin.robust`) -- producing a data variable, named after
+    its catalog variable, along a dimension named after `settings.channel`,
+    whose coordinate is that bin's center.
     `settings.channel` itself is not included as a data variable -- the
     bin coordinate replaces it.
 
@@ -170,10 +171,10 @@ def bin_profile(
     ----------
     dataset : Dataset
         One already-extracted, already-processed profile. Not mutated.
-    settings : BinSettings
-        Supplies `channel` (the channel key to bin by; must be present
-        in `dataset.channels`) and the project-wide/per-channel
-        bin-averaging method settings.
+    settings : BinVariableSettings
+        Supplies `channel` (the variable to bin by; must be present in
+        `dataset.channels`) and each channel's resolved bin-averaging
+        method.
     edges : numpy.typing.NDArray
         Bin edges, as returned by `compute_bin_edges`. May be increasing
         or decreasing; sorted ascending internally since
@@ -193,8 +194,9 @@ def bin_profile(
     ValueError
         If `settings.channel` is not present in `dataset.channels`.
     """
-    channel = settings.channel
-    if channel not in dataset.channels:
+    variable = settings.channel
+    channel = variable.name
+    if variable not in dataset.channels:
         raise ValueError(
             f"Cannot bin by {channel!r}: dataset has no such channel."
         )
@@ -202,18 +204,18 @@ def bin_profile(
     sorted_edges = np.sort(edges)
     centers = (sorted_edges[:-1] + sorted_edges[1:]) / 2
 
-    bin_channel = dataset.channels[channel]
+    bin_channel = dataset.channels[variable]
     bin_coord = {channel: ("obs", bin_channel.data)}
 
     reduced = {}
-    for name, other in dataset.channels.items():
-        if name == channel:
+    for other_variable, other in dataset.channels.items():
+        if other_variable == variable:
             continue
-        method, method_settings = resolve_bin_method(settings, name)
+        method, method_settings = settings.method(other_variable)
         da = xr.DataArray(
             other.data,
             dims=("obs",),
-            attrs=channel_attrs(other),
+            attrs=channel_attrs(other, other_variable),
             coords=bin_coord,
         )
         grouped = da.groupby_bins(
@@ -223,7 +225,7 @@ def bin_profile(
             right=True,
             include_lowest=True,
         )
-        reduced[name] = grouped.reduce(
+        reduced[other_variable.name] = grouped.reduce(
             lambda arr, axis=None, m=method, s=method_settings: reduce_bin(
                 arr, m, s
             ),
@@ -232,7 +234,8 @@ def bin_profile(
     binned = xr.Dataset(reduced)
     binned = binned.rename({f"{channel}_bins": channel})
     binned = binned.reindex({channel: centers})
-    binned[channel].attrs = dict(bin_channel.metadata)
+    binned[channel].attrs = channel_attrs(bin_channel, variable)
+    binned[channel].attrs.pop("history", None)
 
     metadata = dict(dataset.metadata)
     coords = {
@@ -245,14 +248,8 @@ def bin_profile(
     coords["time"] = coords.pop("profile_start_time")
     binned = binned.expand_dims("profile").assign_coords(coords)
     binned["time"].attrs = {"standard_name": "time", "axis": "T"}
-    binned["latitude"].attrs = {
-        "standard_name": "latitude",
-        "units": "degrees_north",
-    }
-    binned["longitude"].attrs = {
-        "standard_name": "longitude",
-        "units": "degrees_east",
-    }
+    binned[LATITUDE.name].attrs = LATITUDE.cf_metadata.to_attrs()
+    binned[LONGITUDE.name].attrs = LONGITUDE.cf_metadata.to_attrs()
 
     attrs = {
         key: sanitize_attr(value)

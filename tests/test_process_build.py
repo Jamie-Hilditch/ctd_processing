@@ -1,6 +1,8 @@
 """Tests for ctd_processing.process.build."""
 
+import dataclasses
 import datetime
+import logging
 from pathlib import Path
 
 import numpy as np
@@ -10,6 +12,13 @@ import pytest
 from ctd_processing.config import ProjectSettings
 from ctd_processing.logging_utils import VERBOSE
 from ctd_processing.process.build import build_dataset
+from ctd_processing.variables.catalog import (
+    ABSOLUTE_PRESSURE,
+    DISSOLVED_OXYGEN_SATURATION,
+    ELECTRICAL_CONDUCTIVITY,
+    RAW_VARIABLES,
+    TEMPERATURE,
+)
 
 
 def _read_rsk(file: Path) -> pyrsktools.RSK:
@@ -63,58 +72,91 @@ def test_build_dataset_metadata_from_instrument_and_project(
     assert dataset.metadata["project_name"] == "test-cruise"
 
 
+def _expected_source_names(rsk: pyrsktools.RSK) -> set[str]:
+    """RBR longNames that are both in `rsk.data` and catalogued raw."""
+    data_field_names = rsk.data.dtype.names or ()
+    return {
+        c.longName
+        for c in rsk.channels
+        if c.longName in data_field_names and c.longName in RAW_VARIABLES
+    }
+
+
+def _source_names(dataset) -> set[str]:
+    """Every channel's `source_channel_name` metadata entry."""
+    return {
+        channel.metadata["source_channel_name"]
+        for channel in dataset.channels.values()
+    }
+
+
 @pytest.mark.requires_example_data
-def test_build_dataset_keys_channels_by_long_name_slug(
+def test_build_dataset_keys_channels_by_catalog_variable(
     example_rsk_path: Path,
 ) -> None:
-    """Channels are keyed by a slug of long_name, not by standard_name.
+    """Channels are keyed by their catalog RawVariable.
 
-    Neither temperature's key ("temperature" vs. standard_name
-    "sea_water_temperature") nor pressure's ("absolute_pressure" vs.
-    "sea_water_pressure") coincides with its standard_name -- checking
-    both demonstrates the key really comes from long_name.
+    The pyrsktools longName survives only as `source_channel_name`, the
+    channel's sole metadata entry -- CF metadata lives on the variable.
     """
     rsk = _read_rsk(example_rsk_path)
 
     dataset = build_dataset(rsk, example_rsk_path, ProjectSettings())
 
-    temperature = dataset.channels["temperature"]
-    assert temperature.metadata["standard_name"] == "sea_water_temperature"
-    assert temperature.metadata["long_name"] == "Sea water temperature"
-    assert temperature.metadata["source_channel_name"] == "temperature"
+    temperature = dataset.channels[TEMPERATURE]
+    assert temperature.metadata == {"source_channel_name": "temperature"}
     assert np.array_equal(temperature.data, rsk.data["temperature"])
 
-    rsk_temperature_channel = next(
-        c for c in rsk.channels if c.longName == "temperature"
-    )
-    expected_units = (
-        rsk_temperature_channel.unitsPlainText or rsk_temperature_channel.units
-    )
-    assert temperature.metadata["units"] == expected_units
+    pressure = dataset.channels[ABSOLUTE_PRESSURE]
+    assert pressure.metadata == {"source_channel_name": "pressure"}
+    assert np.array_equal(pressure.data, rsk.data["pressure"])
 
-    pressure = dataset.channels["absolute_pressure"]
-    assert pressure.metadata["standard_name"] == "sea_water_pressure"
-    assert pressure.metadata["long_name"] == "Absolute pressure"
+    assert dataset.channels[ELECTRICAL_CONDUCTIVITY].metadata == {
+        "source_channel_name": "conductivity"
+    }
 
 
 @pytest.mark.requires_example_data
-def test_build_dataset_covers_every_data_channel(
+def test_build_dataset_covers_every_catalogued_data_channel(
     example_rsk_path: Path,
 ) -> None:
-    """Every rsk.channels entry with a matching data column is included."""
+    """Every catalogued rsk.channels entry with a data column is read."""
     rsk = _read_rsk(example_rsk_path)
-    data_field_names = rsk.data.dtype.names or ()
 
     dataset = build_dataset(rsk, example_rsk_path, ProjectSettings())
 
-    source_channel_names = {
-        channel.metadata["source_channel_name"]
-        for channel in dataset.channels.values()
-    }
-    expected = {
-        c.longName for c in rsk.channels if c.longName in data_field_names
-    }
-    assert source_channel_names == expected
+    assert _source_names(dataset) == _expected_source_names(rsk)
+    assert all(
+        variable is RAW_VARIABLES[channel.metadata["source_channel_name"]]
+        for variable, channel in dataset.channels.items()
+    )
+
+
+@pytest.mark.requires_example_data
+def test_build_dataset_skips_uncatalogued_channels_with_info_log(
+    example_rsk_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """RBR-derived sea_pressure/salinity/depth are not read, with an INFO log.
+
+    They are derived variables here, computed by the pipeline itself.
+    """
+    rsk = _read_rsk(example_rsk_path)
+    data_field_names = rsk.data.dtype.names or ()
+    present = {"sea_pressure", "salinity", "depth"} & set(data_field_names)
+    assert present, "example file should carry RBR-derived channels"
+    caplog.set_level(logging.INFO, logger="ctd_processing.process.build")
+
+    dataset = build_dataset(rsk, example_rsk_path, ProjectSettings())
+
+    assert not present & _source_names(dataset)
+    [message] = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.INFO
+        and "not catalogued raw variables" in record.getMessage()
+    ]
+    for name in present:
+        assert name in message
 
 
 @pytest.mark.requires_example_data
@@ -126,20 +168,12 @@ def test_build_dataset_covers_every_data_channel_for_fluorometer_instrument(
     No sea_pressure, has backscatter/chlorophyll/cdom, no oxygen channel.
     """
     rsk = _read_rsk(example_rsk_path_fluorometer)
-    data_field_names = rsk.data.dtype.names or ()
 
     dataset = build_dataset(
         rsk, example_rsk_path_fluorometer, ProjectSettings()
     )
 
-    source_channel_names = {
-        channel.metadata["source_channel_name"]
-        for channel in dataset.channels.values()
-    }
-    expected = {
-        c.longName for c in rsk.channels if c.longName in data_field_names
-    }
-    assert source_channel_names == expected
+    assert _source_names(dataset) == _expected_source_names(rsk)
 
 
 @pytest.mark.requires_example_data
@@ -148,43 +182,42 @@ def test_build_dataset_covers_every_data_channel_for_oxygen_instrument(
 ) -> None:
     """build_dataset also covers a third instrument, with real oxygen data."""
     rsk = _read_rsk(example_rsk_path_oxygen)
-    data_field_names = rsk.data.dtype.names or ()
 
     dataset = build_dataset(rsk, example_rsk_path_oxygen, ProjectSettings())
 
-    source_channel_names = {
-        channel.metadata["source_channel_name"]
-        for channel in dataset.channels.values()
-    }
-    expected = {
-        c.longName for c in rsk.channels if c.longName in data_field_names
-    }
-    assert source_channel_names == expected
+    assert _source_names(dataset) == _expected_source_names(rsk)
 
 
 @pytest.mark.requires_example_data
 def test_build_dataset_maps_dissolved_oxygen_saturation_channel(
     example_rsk_path_oxygen: Path,
 ) -> None:
-    """The real dissolved_o2_saturation channel is read and CF-labeled.
+    """The real dissolved_o2_saturation channel is read under its variable.
 
-    `dataset.channels` keys off a slug of the CF long_name, not the raw
-    pyrsktools identifier, so this channel lives under
-    "dissolved_oxygen_saturation", not "dissolved_o2_saturation" -- that
-    raw identifier survives only as `source_channel_name`.
+    The raw pyrsktools identifier survives only as `source_channel_name`.
     """
     rsk = _read_rsk(example_rsk_path_oxygen)
 
     dataset = build_dataset(rsk, example_rsk_path_oxygen, ProjectSettings())
 
-    oxygen = dataset.channels["dissolved_oxygen_saturation"]
-    assert oxygen.metadata["long_name"] == "Dissolved oxygen saturation"
-    assert (
-        oxygen.metadata["standard_name"]
-        == "fractional_saturation_of_oxygen_in_sea_water"
-    )
-    assert oxygen.metadata["source_channel_name"] == "dissolved_o2_saturation"
+    oxygen = dataset.channels[DISSOLVED_OXYGEN_SATURATION]
+    assert oxygen.metadata == {"source_channel_name": "dissolved_o2_saturation"}
     assert np.array_equal(oxygen.data, rsk.data["dissolved_o2_saturation"])
+
+
+@pytest.mark.requires_example_data
+def test_build_dataset_rejects_unit_mismatch(example_rsk_path: Path) -> None:
+    """A channel recorded in units the catalog does not expect is an error."""
+    rsk = _read_rsk(example_rsk_path)
+    rsk.channels = [
+        dataclasses.replace(c, units="K", unitsPlainText="K")
+        if c.longName == "temperature"
+        else c
+        for c in rsk.channels
+    ]
+
+    with pytest.raises(ValueError, match="units"):
+        build_dataset(rsk, example_rsk_path, ProjectSettings())
 
 
 @pytest.mark.requires_example_data
@@ -210,42 +243,24 @@ def test_build_dataset_logs_at_verbose_level(
 def test_build_dataset_read_channels_restricts_extraction(
     example_rsk_path: Path,
 ) -> None:
-    """read_channels filters by RBR longName, not the derived channel key.
-
-    Requesting "conductivity" (the RBR longName) keeps just that
-    channel, stored under its derived key "electrical_conductivity" --
-    proving filtering happens against longName, not the key itself.
-    """
+    """read_channels restricts extraction to the requested raw variables."""
     rsk = _read_rsk(example_rsk_path)
 
     dataset = build_dataset(
-        rsk, example_rsk_path, ProjectSettings(), ["conductivity"]
+        rsk, example_rsk_path, ProjectSettings(), [ELECTRICAL_CONDUCTIVITY]
     )
 
-    assert set(dataset.channels) == {"electrical_conductivity"}
+    assert set(dataset.channels) == {ELECTRICAL_CONDUCTIVITY}
+    assert dataset.channels[ELECTRICAL_CONDUCTIVITY].metadata == {
+        "source_channel_name": "conductivity"
+    }
 
 
 @pytest.mark.requires_example_data
-def test_build_dataset_read_channels_rejects_derived_key(
+def test_build_dataset_read_channels_empty_extracts_everything(
     example_rsk_path: Path,
 ) -> None:
-    """The derived key is not itself a valid read_channels entry."""
-    rsk = _read_rsk(example_rsk_path)
-
-    with pytest.raises(ValueError, match="electrical_conductivity"):
-        build_dataset(
-            rsk,
-            example_rsk_path,
-            ProjectSettings(),
-            ["electrical_conductivity"],
-        )
-
-
-@pytest.mark.requires_example_data
-def test_build_dataset_read_channels_none_or_empty_extracts_everything(
-    example_rsk_path: Path,
-) -> None:
-    """read_channels=None and read_channels=[] both mean "no filter"."""
+    """The default and an explicit empty read_channels both mean "all"."""
     rsk = _read_rsk(example_rsk_path)
 
     unfiltered = build_dataset(rsk, example_rsk_path, ProjectSettings())
@@ -256,19 +271,24 @@ def test_build_dataset_read_channels_none_or_empty_extracts_everything(
 
 
 @pytest.mark.requires_example_data
-def test_build_dataset_read_channels_unknown_key_raises(
-    example_rsk_path: Path,
+def test_build_dataset_read_channels_missing_variable_raises(
+    example_rsk_path_fluorometer: Path,
 ) -> None:
-    """A read_channels entry never matched by any real channel is an error."""
-    rsk = _read_rsk(example_rsk_path)
+    """A requested raw variable absent from the file is an error."""
+    rsk = _read_rsk(example_rsk_path_fluorometer)
+    data_field_names = rsk.data.dtype.names or ()
+    assert "dissolved_o2_saturation" not in data_field_names
 
-    with pytest.raises(ValueError, match="not_a_real_channel"):
+    with pytest.raises(
+        ValueError, match="dissolved_oxygen_saturation"
+    ) as excinfo:
         build_dataset(
             rsk,
-            example_rsk_path,
+            example_rsk_path_fluorometer,
             ProjectSettings(),
-            ["temperature", "not_a_real_channel"],
+            [TEMPERATURE, DISSOLVED_OXYGEN_SATURATION],
         )
+    assert "read_channels" in str(excinfo.value)
 
 
 @pytest.mark.requires_example_data
@@ -281,7 +301,7 @@ def test_build_dataset_records_read_start_end_time_when_given(
     end = datetime.datetime(2026, 1, 2)
 
     dataset = build_dataset(
-        rsk, example_rsk_path, ProjectSettings(), None, start, end
+        rsk, example_rsk_path, ProjectSettings(), (), start, end
     )
 
     assert dataset.metadata["read_start_time"] == start

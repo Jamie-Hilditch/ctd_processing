@@ -44,17 +44,19 @@ Each deployment then runs through
    previous deployment gets excluded (see
    [Configuration → `[process]`](../configuration.md#process)).
 4. **Build** — [`build_dataset`](../api/process.md) constructs a `Dataset`
-   from the read `RSK`, mapping RBR channel `longName`s to CF metadata and
-   short storage keys via
-   [`cf_channels`](../api/process.md), restricted to `read_channels` if
-   set.
+   from the read `RSK`, mapping each RBR channel to its catalogued raw
+   variable (see [the variable catalog](variables.md)), restricted to
+   `read_channels` if set. Channels that are not catalogued raw variables —
+   including everything Ruskin derived itself — are skipped, and a channel
+   whose units don't match the catalog is an error.
 5. **Raw channel corrections and despiking** —
    [`process_raw_channels`](../api/process.md) applies `remove_holds`,
    `shift`, and `offset` per `[process.raw_channels.<name>]`, then despikes
    any channel enabled in `[process.channels.<name>]`.
-6. **Sea pressure** — [`compute_sea_pressure`](../api/process.md) either
-   trusts the dataset's existing `sea_pressure` channel or recomputes it
-   from `absolute_pressure` minus `atmospheric_pressure`.
+6. **Sea pressure** — `atmospheric_pressure` is recorded in the
+   dataset's metadata, and [`compute_variables`](../api/process.md)
+   computes `sea_pressure` from `absolute_pressure` minus it, for the whole
+   deployment.
 7. **Profile identification** —
    [`find_profiles`](../api/process.md) identifies turnaround cycles from
    `sea_pressure` via `profinder` (both the downcast and upcast of every
@@ -73,12 +75,13 @@ Each deployment then runs through
       - [`attach_geolocation_to_profiles`](../api/process.md) attaches
         each profile's canonical start/end time and a
         `latitude`/`longitude` position, per `[process.geolocation]`.
-      - [`compute_derived_variables`](../api/process.md) computes the
-        TEOS-10 chain via `gsw`, per `[process.derived_variables]`, one
-        quantity at a time across every profile in the deployment,
-        despiking any newly derived channel that's enabled for it
-        immediately after it's computed and before it feeds the next
-        quantity in the chain — pooling the rejection-threshold fit
+      - [`compute_variables`](../api/process.md) computes the
+        outputs enabled in `[process.derived_variables]` via `gsw` — and
+        only those outputs and what they depend on, reusing channels
+        already present such as `sea_pressure` — one quantity at a time
+        across every profile in the deployment, despiking any newly
+        derived variable that's enabled for it immediately after it's
+        computed and before anything downstream uses it — pooling the rejection-threshold fit
         across every profile in the deployment for a more stable fit (see
         [Despiking](despiking.md)), which is why this runs on the whole
         list of profiles at once rather than profile-by-profile.

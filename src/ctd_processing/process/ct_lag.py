@@ -31,6 +31,11 @@ from ctd_processing.config import CTLagSettings
 from ctd_processing.process._shift import shift_array
 from ctd_processing.process.dataset import Dataset
 from ctd_processing.process.raw_channels import shift_time
+from ctd_processing.variables.catalog import (
+    ELECTRICAL_CONDUCTIVITY,
+    SEA_PRESSURE,
+    TEMPERATURE,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -131,19 +136,16 @@ def calculate_ct_lag(
         is empty, or `sea_pressure_min`/`sea_pressure_max` excludes every
         sample).
     """
-    for name in (
-        "electrical_conductivity",
-        "temperature",
-        "sea_pressure",
-    ):
-        if name not in dataset.channels:
+    for variable in (ELECTRICAL_CONDUCTIVITY, TEMPERATURE, SEA_PRESSURE):
+        if variable not in dataset.channels:
             raise ValueError(
-                f"Cannot calculate CT lag: dataset has no {name} channel."
+                "Cannot calculate CT lag: dataset has no "
+                f"{variable.name} channel."
             )
 
-    conductivity = dataset.channels["electrical_conductivity"].data
-    temperature = dataset.channels["temperature"].data
-    sea_pressure = dataset.channels["sea_pressure"].data
+    conductivity = dataset.channels[ELECTRICAL_CONDUCTIVITY].data
+    temperature = dataset.channels[TEMPERATURE].data
+    sea_pressure = dataset.channels[SEA_PRESSURE].data
 
     pressure_min = (
         settings.sea_pressure_min
@@ -229,5 +231,5 @@ def process_ct_lag(
         return dataset
 
     lag = calculate_ct_lag(dataset, spans, settings)
-    shift_time(dataset.channels["electrical_conductivity"], lag)
+    shift_time(dataset.channels[ELECTRICAL_CONDUCTIVITY], lag)
     return dataset

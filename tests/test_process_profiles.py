@@ -12,13 +12,14 @@ from ctd_processing.process.profiles import (
     find_profiles,
     resolve_cast_slices,
 )
+from ctd_processing.variables.catalog import SEA_PRESSURE
 
 
 def _dataset_with_sea_pressure(pressure: np.ndarray) -> Dataset:
     n = pressure.size
     time = np.datetime64("2024-01-01") + np.arange(n) * np.timedelta64(1, "s")
     dataset = Dataset(time=Channel(data=time))
-    dataset.add_channel("sea_pressure", Channel(data=pressure))
+    dataset.add_channel(SEA_PRESSURE, Channel(data=pressure))
     return dataset
 
 

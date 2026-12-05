@@ -81,3 +81,85 @@ def test_kinds_are_as_declared() -> None:
         catalog.ABSOLUTE_PRESSURE,
         catalog.ATMOSPHERIC_PRESSURE_REFERENCE,
     )
+
+
+@pytest.mark.parametrize(
+    ("source_name", "name", "long_name", "standard_name"),
+    [
+        (
+            "temperature",
+            "temperature",
+            "Sea water temperature",
+            "sea_water_temperature",
+        ),
+        (
+            "pressure",
+            "absolute_pressure",
+            "Absolute pressure",
+            "sea_water_pressure",
+        ),
+        (
+            "conductivity",
+            "electrical_conductivity",
+            "Sea water electrical conductivity",
+            "sea_water_electrical_conductivity",
+        ),
+        (
+            "dissolved_o2_concentration",
+            "dissolved_oxygen_concentration",
+            "Dissolved oxygen concentration",
+            "mole_concentration_of_dissolved_molecular_oxygen_in_sea_water",
+        ),
+        (
+            "dissolved_o2_saturation",
+            "dissolved_oxygen_saturation",
+            "Dissolved oxygen saturation",
+            "fractional_saturation_of_oxygen_in_sea_water",
+        ),
+        (
+            "chlorophyll",
+            "chlorophyll_fluorescence_raw_counts",
+            "Chlorophyll fluorescence (raw counts)",
+            None,
+        ),
+    ],
+)
+def test_raw_variable_names_and_cf_metadata(
+    source_name: str, name: str, long_name: str, standard_name: str | None
+) -> None:
+    """Raw variables rename pyrsktools channels and carry CF metadata.
+
+    A "sea water" qualifier is dropped from the name but kept in the
+    standard_name; a channel with no CF standard name (raw counts) has
+    ``standard_name=None``.
+    """
+    variable = catalog.RAW_VARIABLES[source_name]
+    assert variable.name == name
+    assert variable.cf_metadata.long_name == long_name
+    assert variable.cf_metadata.standard_name == standard_name
+
+
+@pytest.mark.parametrize(
+    ("variable", "standard_name"),
+    [
+        (catalog.SEA_PRESSURE, "sea_water_pressure_due_to_sea_water"),
+        (catalog.PRACTICAL_SALINITY, "sea_water_practical_salinity"),
+        (catalog.SPEED_OF_SOUND, "speed_of_sound_in_sea_water"),
+    ],
+    ids=lambda v: getattr(v, "name", v),
+)
+def test_derived_variable_standard_names(
+    variable: DerivedVariable, standard_name: str
+) -> None:
+    """Derived variables carry their CF standard_name."""
+    assert variable.cf_metadata.standard_name == standard_name
+
+
+def test_docs_catalog_table_lists_every_variable() -> None:
+    """docs/concepts/variables.md has a table row for every variable."""
+    docs = Path(__file__).parents[1] / "docs" / "concepts" / "variables.md"
+    text = docs.read_text(encoding="utf-8")
+    missing = [
+        name for name in catalog.VARIABLES if f"| `{name}` |" not in text
+    ]
+    assert not missing, f"Add these to {docs.name}: {missing}"

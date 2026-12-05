@@ -9,7 +9,7 @@ it reads a single saved profile file back into a `Dataset`. Extracting a
 profile out of a full deployment `Dataset` (`Dataset.subset`), geolocating
 it, and computing its derived variables (see
 `ctd_processing.process.geolocation.attach_geolocation_to_profiles` and
-`ctd_processing.process.derived_variables.compute_derived_variables`) all
+`ctd_processing.process.derived_variables.compute_variables`) all
 happen before `save_profile` is called -- see
 `ctd_processing.process.process_deployment`.
 """
@@ -17,7 +17,7 @@ happen before `save_profile` is called -- see
 import logging
 from pathlib import Path
 
-from ctd_processing.config import ProcessSettings
+from ctd_processing.config import ProcessSettings, VariableSettings
 from ctd_processing.process.dataset import Dataset
 from ctd_processing.process.save_netcdf import read_netcdf, write_netcdf
 from ctd_processing.process.save_parquet import read_parquet, write_parquet
@@ -57,6 +57,7 @@ def save_profile(
     index: int,
     directory: Path,
     process_settings: ProcessSettings,
+    variable_settings: VariableSettings,
 ) -> Path:
     """Write one already-extracted, already-processed profile under `directory`.
 
@@ -87,9 +88,11 @@ def save_profile(
     process_settings : ProcessSettings
         Supplies `process_settings.profile_format` (the file format to
         write the profile as) and, forwarded to `write_netcdf`/
-        `write_parquet`, `process_settings.output_dtype`/`channels` (each
-        channel's output dtype -- see
-        `ctd_processing.config.resolve_output_dtype`).
+        `write_parquet`, its compression settings.
+    variable_settings : VariableSettings
+        Forwarded to `write_netcdf`/`write_parquet`, supplying each
+        channel's output dtype (see
+        `ctd_processing.config.VariableSettings.output_dtype`).
 
     Returns
     -------
@@ -105,9 +108,11 @@ def save_profile(
     filename = profile_filename(dataset, index, extension)
     path = deployment_directory / filename
     if format == "netcdf":
-        write_netcdf(profile_dataset, path, process_settings)
+        write_netcdf(profile_dataset, path, process_settings, variable_settings)
     else:
-        write_parquet(profile_dataset, path, process_settings)
+        write_parquet(
+            profile_dataset, path, process_settings, variable_settings
+        )
     return path
 
 

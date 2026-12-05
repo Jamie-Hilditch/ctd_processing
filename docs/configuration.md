@@ -45,16 +45,19 @@ Directory locations for each pipeline stage — see
 Settings for the `process` command — see
 [`ProcessSettings`](api/config.md).
 
-- **`read_channels`** restricts which RBR channels are extracted from the
-  `.rsk` file at all. Defaults to every channel present.
+- **`read_channels`** restricts which raw variables are extracted from the
+  `.rsk` file at all, by [catalog](concepts/variables.md) name (e.g.
+  `"electrical_conductivity"`, not RBR's `"conductivity"`). Defaults to every
+  catalogued raw variable present.
 - **`start_time`**/**`end_time`** restrict which samples are read at all,
   via `pyrsktools.RSK.readdata`'s time bounds — see
   [Per-instrument and per-deployment overrides](#per-instrument-and-per-deployment-overrides)
   below for the main use case: excluding a redeployed instrument's
   leftover data from a previous deployment. Unset by default (no bound).
-- **`atmospheric_pressure`**, if set, forces `sea_pressure` to be
-  recomputed from `absolute_pressure`; left unset, the dataset's own
-  `sea_pressure` channel is trusted.
+- **`atmospheric_pressure`** (dbar, default `10.1325`, the standard
+  atmosphere) is subtracted from `absolute_pressure` to compute
+  `sea_pressure`. `sea_pressure` is always computed this way; a
+  `sea_pressure` channel Ruskin stored in the `.rsk` file is never read.
 - **`profile_format`** — `"parquet"` (default) or `"netcdf"` — selects the
   extracted-profile file format, each with its own compression table
   (`parquet_compression` / `netcdf_compression`).
@@ -121,6 +124,12 @@ configured, with no numeric fallback.
 enabled by default; `potential_temperature`, `sound_speed`, `density`,
 `spiciness`, `freezing_point`, `thermal_expansion`, `haline_contraction`,
 and `oxygen_concentration` are opt-in.
+
+Variables are computed on demand: only the enabled outputs and whatever they
+depend on are computed, and only the inputs they need are required. With
+only `z` enabled, for example, no conductivity or temperature is needed and
+no salinity is computed. See the [variable catalog](concepts/variables.md)
+for every variable's dependencies and the name it is written under.
 
 ### Despiking
 

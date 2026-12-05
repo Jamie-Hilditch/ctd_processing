@@ -22,11 +22,13 @@ nav = [
   { "Concepts" = [
     "concepts/pipeline.md",
     "concepts/despiking.md",
+    "concepts/variables.md",
   ] },
   { "API reference" = [
     "api/config.md",
     "api/process.md",
     "api/bin.md",
+    "api/variables.md",
     "api/misc.md",
   ] },
   { "Contributing" = "contributing.md" },

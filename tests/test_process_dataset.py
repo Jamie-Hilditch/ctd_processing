@@ -5,6 +5,7 @@ import pytest
 
 from ctd_processing.process.channel import Channel
 from ctd_processing.process.dataset import Dataset
+from ctd_processing.variables.catalog import SEA_PRESSURE, TEMPERATURE
 
 
 def _time_channel(values: list[float]) -> Channel:
@@ -68,29 +69,21 @@ def test_add_channel_adds_and_records_history() -> None:
     dataset = Dataset(time=_time_channel([0.0, 1.0, 2.0]))
     temperature = Channel(data=np.array([10.0, 11.0, 12.0]))
 
-    dataset.add_channel("temperature", temperature)
+    dataset.add_channel(TEMPERATURE, temperature)
 
-    assert dataset.channels["temperature"] is temperature
+    assert dataset.channels[TEMPERATURE] is temperature
     assert dataset.history == ["added channel 'temperature'"]
 
 
 def test_add_channel_rejects_duplicate_name() -> None:
-    """Adding a channel under an already-used name raises ValueError."""
+    """Adding a channel under an already-present variable raises ValueError."""
     dataset = Dataset(time=_time_channel([0.0, 1.0, 2.0]))
-    dataset.add_channel("temperature", Channel(data=np.array([1.0, 2.0, 3.0])))
+    dataset.add_channel(TEMPERATURE, Channel(data=np.array([1.0, 2.0, 3.0])))
 
     with pytest.raises(ValueError, match="temperature"):
         dataset.add_channel(
-            "temperature", Channel(data=np.array([4.0, 5.0, 6.0]))
+            TEMPERATURE, Channel(data=np.array([4.0, 5.0, 6.0]))
         )
-
-
-def test_add_channel_rejects_reserved_time_name() -> None:
-    """'time' is reserved for Dataset.time; add_channel rejects it."""
-    dataset = Dataset(time=_time_channel([0.0, 1.0, 2.0]))
-
-    with pytest.raises(ValueError, match="time"):
-        dataset.add_channel("time", Channel(data=np.array([1.0, 2.0, 3.0])))
 
 
 def test_add_channel_rejects_mismatched_length() -> None:
@@ -98,64 +91,54 @@ def test_add_channel_rejects_mismatched_length() -> None:
     dataset = Dataset(time=_time_channel([0.0, 1.0, 2.0]))
 
     with pytest.raises(ValueError, match="length"):
-        dataset.add_channel("temperature", Channel(data=np.array([1.0, 2.0])))
+        dataset.add_channel(TEMPERATURE, Channel(data=np.array([1.0, 2.0])))
 
 
 def test_remove_channel_pops_and_records_history() -> None:
     """remove_channel returns and removes the channel, logging it."""
     dataset = Dataset(time=_time_channel([0.0, 1.0, 2.0]))
     temperature = Channel(data=np.array([10.0, 11.0, 12.0]))
-    dataset.add_channel("temperature", temperature)
+    dataset.add_channel(TEMPERATURE, temperature)
 
-    removed = dataset.remove_channel("temperature")
+    removed = dataset.remove_channel(TEMPERATURE)
 
     assert removed is temperature
-    assert "temperature" not in dataset.channels
+    assert TEMPERATURE not in dataset.channels
     assert dataset.history[-1] == "removed channel 'temperature'"
 
 
 def test_remove_channel_missing_name_raises_keyerror() -> None:
-    """Removing an unknown channel name raises KeyError."""
+    """Removing an absent channel raises KeyError."""
     dataset = Dataset(time=_time_channel([0.0, 1.0]))
 
     with pytest.raises(KeyError):
-        dataset.remove_channel("does_not_exist")
-
-
-def test_remove_channel_time_raises_keyerror() -> None:
-    """'time' was never in `channels`, so removing it raises KeyError."""
-    dataset = Dataset(time=_time_channel([0.0, 1.0]))
-
-    with pytest.raises(KeyError):
-        dataset.remove_channel("time")
+        dataset.remove_channel(SEA_PRESSURE)
 
 
 def test_subset_applies_same_indices_to_every_channel() -> None:
     """subset() slices time and every added channel identically."""
     dataset = Dataset(time=_time_channel([0.0, 1.0, 2.0, 3.0]))
     dataset.add_channel(
-        "temperature", Channel(data=np.array([10.0, 11.0, 12.0, 13.0]))
+        TEMPERATURE, Channel(data=np.array([10.0, 11.0, 12.0, 13.0]))
     )
 
     result = dataset.subset(slice(1, 3), "extracted profile")
 
     assert np.array_equal(result.time.data, [1.0, 2.0])
-    assert np.array_equal(result.channels["temperature"].data, [11.0, 12.0])
+    assert np.array_equal(result.channels[TEMPERATURE].data, [11.0, 12.0])
     assert result.length == 2
 
 
 def test_subset_returned_dataset_is_independent_of_source() -> None:
     """Mutating the subset result does not affect the source dataset."""
     dataset = Dataset(time=_time_channel([0.0, 1.0, 2.0]))
-    dataset.add_channel(
-        "temperature", Channel(data=np.array([10.0, 11.0, 12.0]))
-    )
+    dataset.add_channel(TEMPERATURE, Channel(data=np.array([10.0, 11.0, 12.0])))
 
     result = dataset.subset(slice(None), "full copy")
-    result.channels["temperature"].data[0] = 999.0
+    result.channels[TEMPERATURE].data[0] = 999.0
     result.time.data[0] = 999.0
 
-    assert dataset.channels["temperature"].data[0] == 10.0
+    assert dataset.channels[TEMPERATURE].data[0] == 10.0
     assert dataset.time.data[0] == 0.0
 
 
@@ -180,9 +163,7 @@ def test_subset_history_and_metadata_independently_copied() -> None:
 def test_repr_names_channels_without_dumping_them() -> None:
     """repr() lists channel names instead of each channel's own repr."""
     dataset = Dataset(time=_time_channel([0.0, 1.0, 2.0]))
-    dataset.add_channel(
-        "temperature", Channel(data=np.array([10.0, 11.0, 12.0]))
-    )
+    dataset.add_channel(TEMPERATURE, Channel(data=np.array([10.0, 11.0, 12.0])))
 
     text = repr(dataset)
 
@@ -194,9 +175,7 @@ def test_repr_names_channels_without_dumping_them() -> None:
 def test_str_gives_concise_human_readable_summary() -> None:
     """str() gives a short summary of sample count and channel names."""
     dataset = Dataset(time=_time_channel([0.0, 1.0, 2.0]))
-    dataset.add_channel(
-        "temperature", Channel(data=np.array([10.0, 11.0, 12.0]))
-    )
+    dataset.add_channel(TEMPERATURE, Channel(data=np.array([10.0, 11.0, 12.0])))
 
     text = str(dataset)
 

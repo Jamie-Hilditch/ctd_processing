@@ -1,7 +1,11 @@
 """Configuration model and loading utilities for ctd_processing."""
 
 import datetime
+import logging
 import tomllib
+import types
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
@@ -19,6 +23,17 @@ from pydantic_settings import (
     PydanticBaseSettingsSource,
     SettingsConfigDict,
 )
+
+from ctd_processing.variables import catalog
+from ctd_processing.variables.catalog import VARIABLES
+from ctd_processing.variables.model import (
+    ChannelVariable,
+    DerivedVariable,
+    RawVariable,
+    Variable,
+)
+
+logger = logging.getLogger(__name__)
 
 
 def _check_output_dtype(value: str) -> None:
@@ -432,18 +447,20 @@ class GeolocationSettings(BaseModel):
 class DerivedVariablesSettings(BaseModel):
     """Settings for TEOS-10 derived variables computed via `gsw`.
 
-    See `ctd_processing.process.derived_variables.compute_derived_variables`,
-    applied to every profile's `Dataset` after a position has been attached
-    to each of them (see `GeolocationSettings`) but before they are written
-    out (see `ctd_processing.process.process_deployment`). Every quantity
-    here is
-    derived from the profile's `electrical_conductivity`,
-    `temperature`, and `sea_pressure` channels, plus its
-    `latitude`/`longitude` position. Disabling a field only omits that
-    channel from the output -- the underlying practical/absolute
-    salinity and conservative temperature chain is always computed
-    internally regardless of which fields are enabled, since later
-    quantities (e.g. `potential_density`) depend on it.
+    Each enabled field selects one derived variable from
+    `ctd_processing.variables.catalog` (see `DERIVED_OUTPUT_FLAGS`), which
+    `ctd_processing.process.derived_variables.compute_variables` computes
+    for every profile after a position has been attached to each of them
+    (see `GeolocationSettings`) and before they are written out (see
+    `ctd_processing.process.process_deployment`).
+
+    Only what the enabled fields need is computed: an intermediate such as
+    practical salinity is computed (and despiked, if configured) only when
+    an enabled output depends on it, and is written out only when its own
+    field is enabled. Likewise, an input channel (e.g.
+    `electrical_conductivity`) or the profile's position is only required
+    by the fields that use it. Disabling every field skips derived
+    variables entirely.
 
     Attributes
     ----------
@@ -453,33 +470,27 @@ class DerivedVariablesSettings(BaseModel):
         ``True``.
     practical_salinity : bool
         Whether to compute practical salinity (`gsw.SP_from_C`), added
-        under ``"practical_salinity"`` -- overwriting any channel already
-        present there (e.g. from the instrument's own onboard
-        computation), since this one incorporates whatever upstream
-        raw-channel/CT-lag corrections were applied, which an
-        onboard-computed value would not. Defaults to ``True``.
+        under ``"practical_salinity"``. Computed from the corrected
+        measured channels; an instrument's own onboard salinity is never
+        read. Defaults to ``True``.
     absolute_salinity : bool
         Whether to compute absolute salinity (`gsw.SA_from_SP`), added
-        under ``"absolute_salinity"`` (overwriting, as above). Defaults
-        to ``True``.
+        under ``"absolute_salinity"``. Defaults to ``True``.
     conservative_temperature : bool
         Whether to compute conservative temperature (`gsw.CT_from_t`),
         added under ``"conservative_temperature"``. Defaults to ``True``.
     potential_density : bool
         Whether to compute potential density anomaly referenced to 0 dbar
-        (`gsw.sigma0`), added under ``"density_anomaly"`` (overwriting,
-        as above) -- the same channel key already used for an
-        instrument's own onboard-computed potential density anomaly (see
-        `ctd_processing.process.cf_channels`). Defaults to ``True``.
+        (`gsw.sigma0`), added under ``"density_anomaly"``. Defaults to
+        ``True``.
     potential_temperature : bool
         Whether to compute potential temperature referenced to 0 dbar
-        (`gsw.pt0_from_t`), added under ``"potential_temperature"``
-        (overwriting, as above). Defaults to ``False``.
+        (`gsw.pt0_from_t`), added under ``"potential_temperature"``.
+        Defaults to ``False``.
     sound_speed : bool
         Whether to compute the speed of sound in sea water
-        (`gsw.sound_speed`), added under
-        ``"speed_of_sound"`` (overwriting, as above).
-        Defaults to ``False``.
+        (`gsw.sound_speed`), added under ``"speed_of_sound"``. Defaults
+        to ``False``.
     density : bool
         Whether to compute in-situ density (`gsw.rho`), added under
         ``"sea_water_density"``. Defaults to ``False``.
@@ -507,13 +518,11 @@ class DerivedVariablesSettings(BaseModel):
         Whether to derive an oxygen concentration from a measured
         ``dissolved_oxygen_saturation`` channel and the oxygen
         solubility at 100% air-sea equilibrium (`gsw.O2sol`), added
-        under ``"oxygen_concentration_from_saturation"``. Unlike every
-        other field here, this one's input is not present on every
-        dataset -- if enabled and `dataset.channels` has no
-        ``dissolved_oxygen_saturation`` channel,
-        `ctd_processing.process.derived_variables.compute_derived_variables`
-        raises ``ValueError`` naming it, rather than silently skipping
-        it. Defaults to ``False``.
+        under ``"oxygen_concentration_from_saturation"``. Requires a
+        ``dissolved_oxygen_saturation`` channel, which not every
+        instrument records: if enabled and a profile has none,
+        `ctd_processing.process.derived_variables.compute_variables`
+        raises ``ValueError`` naming it. Defaults to ``False``.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -555,7 +564,7 @@ class DespikeChannelOverride(BaseModel):
         Override of the project-wide
         `DespikeSettings.reference_window_length` for this channel. Not
         validated here -- an even value only fails once merged and
-        resolved (see `resolve_despike_settings`). Optional; defaults to
+        resolved (see `resolve_variable_settings`). Optional; defaults to
         ``None``, meaning inherit.
     fit_percentile : float or None
         Override of the project-wide `DespikeSettings.fit_percentile` for
@@ -573,7 +582,7 @@ class DespikeChannelOverride(BaseModel):
         Override of the project-wide `DespikeSettings.rejection_threshold`
         for this channel. Not validated here -- required-together with
         `rejection_method` only once merged and resolved (see
-        `resolve_despike_settings`). Optional; defaults to ``None``,
+        `resolve_variable_settings`). Optional; defaults to ``None``,
         meaning inherit.
     """
 
@@ -591,7 +600,7 @@ class DespikeSettings(BaseModel):
     """Project-wide default settings for despiking with a rolling median.
 
     See `ctd_processing.process.despike` and
-    `ctd_processing.config.resolve_despike_settings`. A channel is
+    `ctd_processing.config.resolve_variable_settings`. A channel is
     smoothed with a rolling median filter of `reference_window_length` to
     get a "reference" series; points whose residual against that
     reference exceeds a rejection threshold are replaced with NaN, in a
@@ -715,12 +724,10 @@ class DespikeSettings(BaseModel):
 class ChannelSettings(BaseModel):
     """Per-channel output settings: despiking and output precision.
 
-    An entry in `ProcessSettings.channels`, keyed by channel name -- the
-    same key namespace as `ProcessSettings.raw_channels`: raw channels
-    (e.g. ``"temperature"``) and derived-variable channels (e.g.
-    ``"practical_salinity"``, matching
-    `ctd_processing.process.derived_variables`'s output keys). A channel
-    with no entry here uses every default below.
+    An entry in `ProcessSettings.channels`, keyed by the catalog name of
+    a raw variable (e.g. ``"temperature"``) or a derived variable (e.g.
+    ``"practical_salinity"``) -- see `ctd_processing.variables.catalog`.
+    A channel with no entry here uses every default below.
 
     Attributes
     ----------
@@ -728,12 +735,13 @@ class ChannelSettings(BaseModel):
         Whether to despike this channel. ``False`` (the default): not
         despiked. ``True``: despiked using the project-wide
         `ProcessSettings.despiking` defaults, as overridden by
-        `despiking` below (see `resolve_despike_settings`). Despiking
+        `despiking` below (see `resolve_variable_settings`). Despiking
         runs as soon as a channel exists -- for raw channels, before any
         derived variable is computed from them; for derived channels,
         immediately after that quantity is computed and before it feeds
         the next one (e.g. `practical_salinity` is despiked before it's
-        used to compute `absolute_salinity`).
+        used to compute `absolute_salinity`). A derived variable that
+        nothing enabled depends on is never computed, so never despiked.
     despiking : DespikeChannelOverride
         This channel's overrides of the project-wide
         `ProcessSettings.despiking` defaults' `threshold`/
@@ -748,7 +756,7 @@ class ChannelSettings(BaseModel):
         ``"float64"``) this channel's data is cast to when written.
         Optional; defaults to ``None``, meaning use
         `ProcessSettings.output_dtype`, the project-wide default. See
-        `resolve_output_dtype`.
+        `VariableSettings.output_dtype`.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -886,22 +894,16 @@ class ProcessSettings(BaseModel):
     Attributes
     ----------
     read_channels : list[str]
-        Restrict which channels are extracted from the deployment's raw
-        ``.rsk`` data to exactly these RBR channel names -- the raw
-        `pyrsktools.datatypes.Channel.longName` values the data is
-        actually saved under on the instrument (e.g. ``"temperature"``,
-        ``"conductivity"``), *not*
-        `ctd_processing.process.cf_channels.channel_key_for_longname`'s
-        derived key (the same keys `raw_channels` is keyed by -- e.g.
-        ``"electrical_conductivity"`` for RBR's ``"conductivity"``).
-        Applied while building the `Dataset` from the ``.rsk`` file (see
-        `ctd_processing.process.build.build_dataset`), before any other
-        processing step, so a channel excluded here is never read into
-        memory at all. If a requested channel is not present in the
-        deployment -- unrecognized, or reported by the instrument but not
-        logged in this schedule -- that is an error, not a silent skip.
-        Defaults to an empty list, meaning every channel with data
-        present is extracted (the unfiltered default).
+        Restrict which raw variables are read from the deployment's
+        ``.rsk`` file to exactly these catalog names (e.g.
+        ``"temperature"``, ``"electrical_conductivity"`` -- see
+        `ctd_processing.variables.catalog`). Applied while building the
+        `Dataset` (see `ctd_processing.process.build.build_dataset`),
+        before any other processing step, so a variable excluded here is
+        never read into memory at all. Naming anything that is not a
+        catalogued raw variable, or a raw variable the deployment did not
+        record, is an error. Defaults to an empty list, meaning every
+        catalogued raw variable present in the file is read.
     start_time : datetime.datetime or None
         If set, only samples at or after this time are read from the
         ``.rsk`` file -- applied via `pyrsktools.RSK.readdata`'s ``t1``
@@ -921,28 +923,22 @@ class ProcessSettings(BaseModel):
         this time are read. Optional; defaults to ``None``, meaning no
         upper bound. Must be strictly after `start_time` if both are set.
     raw_channels : dict[str, RawChannelSettings]
-        Per-raw-channel processing settings, keyed by
-        `ctd_processing.process.cf_channels.channel_key_for_longname`'s
-        result for that channel -- the same short identifier a channel
-        ends up under in `ctd_processing.process.dataset.Dataset.channels`
-        (e.g. ``"temperature"``), not the raw pyrsktools field
-        name and not the full CF `standard_name`. A channel needs no
-        entry here at all; an absent entry just means
-        `RawChannelSettings`'s defaults apply to it. Defaults to an empty
-        dict.
-    atmospheric_pressure : float or None
+        Per-raw-variable processing settings, keyed by the raw variable's
+        catalog name (e.g. ``"temperature"`` -- see
+        `ctd_processing.variables.catalog`). A variable needs no entry
+        here at all; an absent entry just means `RawChannelSettings`'s
+        defaults apply to it. A key that is not a catalogued raw variable
+        is ignored with a warning (see `resolve_variable_settings`).
+        Defaults to an empty dict.
+    atmospheric_pressure : float
         Constant atmospheric pressure, in dbar, subtracted from the
-        `absolute_pressure` channel to (re)compute `sea_pressure`,
-        overwriting any `sea_pressure` channel already present in the
-        dataset (see `ctd_processing.process.sea_pressure.
-        compute_sea_pressure`). Optional; defaults to ``None``, meaning
-        the dataset's own `sea_pressure` channel is trusted and used
-        as-is -- RBR's Ruskin software commonly derives this itself from
-        `absolute_pressure` and a per-deployment atmospheric reference
-        before the ``.rsk`` file is even read, so there is nothing to
-        recompute unless a different atmospheric pressure is wanted.
-        With ``None``, it is an error for the dataset to have no
-        `sea_pressure` channel at all.
+        `absolute_pressure` channel to compute `sea_pressure` (see
+        `ctd_processing.variables.catalog.SEA_PRESSURE`). A
+        `sea_pressure` channel stored in the ``.rsk`` file by RBR's
+        Ruskin software is never read: it is a derived quantity, so it is
+        always recomputed here from the measured `absolute_pressure`. The
+        value used is recorded in every output file's metadata. Defaults
+        to ``10.1325`` (one standard atmosphere).
     profiles : ProfileSettings
         Settings for identifying individual profiles from `sea_pressure`
         (see `ProfileSettings`). Optional; every field has a default.
@@ -991,15 +987,17 @@ class ProcessSettings(BaseModel):
         entry in `channels` instead. Optional; every field has a default.
     channels : dict[str, ChannelSettings]
         Per-channel output settings -- despiking and `output_dtype` --
-        keyed the same way as `raw_channels` (see `ChannelSettings`). A
+        keyed by catalog name, raw or derived (see `ChannelSettings`). A
         channel needs no entry here at all; an absent entry just means
         `ChannelSettings`'s defaults apply to it (not despiked, written
-        in `output_dtype`). Defaults to an empty dict.
+        in `output_dtype`). A key that is not a catalogued raw or derived
+        variable is ignored with a warning (see
+        `resolve_variable_settings`). Defaults to an empty dict.
     output_dtype : str
         Project-wide default numpy floating-point dtype (e.g.
         ``"float32"``, ``"float64"``) every channel is cast to when
         written, unless overridden by that channel's own
-        `ChannelSettings.output_dtype` (see `resolve_output_dtype`).
+        `ChannelSettings.output_dtype` (see `VariableSettings.output_dtype`).
         Defaults to ``"float32"``.
     """
 
@@ -1009,7 +1007,7 @@ class ProcessSettings(BaseModel):
     start_time: datetime.datetime | None = None
     end_time: datetime.datetime | None = None
     raw_channels: dict[str, RawChannelSettings] = Field(default_factory=dict)
-    atmospheric_pressure: float | None = None
+    atmospheric_pressure: float = 10.1325
     profiles: ProfileSettings = Field(default_factory=ProfileSettings)
     ct_lag: CTLagSettings = Field(default_factory=CTLagSettings)
     profile_format: Literal["netcdf", "parquet"] = "parquet"
@@ -1085,7 +1083,7 @@ class TrimmedMeanSettings(BaseModel):
 class TrimmedMeanOverride(BaseModel):
     """One channel's override of the project-wide `TrimmedMeanSettings`.
 
-    See `BinChannelSettings.trimmed_mean` and `resolve_bin_method`.
+    See `BinChannelSettings.trimmed_mean` and `resolve_bin_variable_settings`.
 
     Attributes
     ----------
@@ -1122,7 +1120,8 @@ class WinsorizedMeanSettings(BaseModel):
 class WinsorizedMeanOverride(BaseModel):
     """One channel's override of the project-wide `WinsorizedMeanSettings`.
 
-    See `BinChannelSettings.winsorized_mean` and `resolve_bin_method`.
+    See `BinChannelSettings.winsorized_mean` and
+    `resolve_bin_variable_settings`.
 
     Attributes
     ----------
@@ -1168,7 +1167,7 @@ class HuberSettings(BaseModel):
 class HuberOverride(BaseModel):
     """One channel's override of the project-wide `HuberSettings`.
 
-    See `BinChannelSettings.huber` and `resolve_bin_method`.
+    See `BinChannelSettings.huber` and `resolve_bin_variable_settings`.
 
     Attributes
     ----------
@@ -1220,7 +1219,7 @@ class BiweightSettings(BaseModel):
 class BiweightOverride(BaseModel):
     """One channel's override of the project-wide `BiweightSettings`.
 
-    See `BinChannelSettings.biweight` and `resolve_bin_method`.
+    See `BinChannelSettings.biweight` and `resolve_bin_variable_settings`.
 
     Attributes
     ----------
@@ -1251,7 +1250,7 @@ class BinChannelSettings(BaseModel):
     setting unchanged. Unlike `ChannelSettings.despike`, there is no
     enable/disable flag here: every channel is always bin-averaged by
     some method, whether inherited or overridden (see
-    `resolve_bin_method`).
+    `resolve_bin_variable_settings`).
 
     Attributes
     ----------
@@ -1299,16 +1298,16 @@ class BinSettings(BaseModel):
     See `ctd_processing.process.binning`, which bins every profile passed
     to ``bin`` onto a common grid along `channel`, reduces every other
     channel within each bin using `method` (or that channel's override
-    in `channels`, see `resolve_bin_method`), and stacks the results
+    in `channels`, see `resolve_bin_variable_settings`), and stacks the results
     along a new ``profile`` dimension.
 
     Attributes
     ----------
     channel : str
-        The channel key to bin by -- any key valid in
-        `ctd_processing.process.dataset.Dataset.channels` (e.g. ``"z"``,
-        ``"sea_pressure"``), not necessarily one of `Dataset.channels`
-        default set. Defaults to ``"z"`` (height, in meters, negative in
+        Catalog name of the raw or derived variable to bin by (e.g.
+        ``"z"``, ``"sea_pressure"`` -- see
+        `ctd_processing.variables.catalog`). Naming anything else is an
+        error. Defaults to ``"z"`` (height, in meters, negative in
         the ocean -- see
         `ctd_processing.config.DerivedVariablesSettings.z`).
     step : float
@@ -1355,7 +1354,7 @@ class BinSettings(BaseModel):
         method's parameters are configured on the matching field below.
         Whether a given channel uses this default or an override is
         configured on that channel's entry in `channels` (see
-        `resolve_bin_method`). Defaults to ``"huber"`` -- a robust
+        `resolve_bin_variable_settings`). Defaults to ``"huber"`` -- a robust
         M-estimator that matches the plain mean's efficiency on clean
         data but resists the occasional non-physical outlier, unlike
         `"mean"`'s 0% breakdown point.
@@ -1380,10 +1379,11 @@ class BinSettings(BaseModel):
         default.
     channels : dict[str, BinChannelSettings]
         Per-channel bin-averaging method overrides, keyed the same way
-        as `ProcessSettings.channels` (see `BinChannelSettings`). A
-        channel needs no entry here at all; an absent entry just means
-        it inherits `method` and every project-wide per-method setting
-        unchanged. Defaults to an empty dict.
+        as `ProcessSettings.channels` (see `BinChannelSettings`); a key
+        that is not a catalogued raw or derived variable is ignored with
+        a warning. A channel needs no entry here at all; an absent entry
+        just means it inherits `method` and every project-wide
+        per-method setting unchanged. Defaults to an empty dict.
 
     Raises
     ------
@@ -1732,51 +1732,303 @@ def resolve_process_settings(
     return ProcessSettings.model_validate(merged)
 
 
-def resolve_despike_settings(
-    process_settings: ProcessSettings,
-) -> dict[str, DespikeSettings]:
-    """Resolve the effective `DespikeSettings` for every configured channel.
+def _channel_variable(table: str, name: str) -> ChannelVariable | None:
+    """Look up the raw or derived variable a configuration key names.
 
-    For each `process_settings.channels` entry whose `despike` is
-    ``True``, deep-merges its `despiking`'s non-``None`` override fields
-    onto `process_settings.despiking`'s own `threshold`/
-    `reference_window_length`/`scale_window_length`/`iterations` (the
-    project-wide defaults) and validates the
-    result -- the same override mechanism `resolve_process_settings`
-    uses for instrument/deployment overrides, applied one level deeper.
-    A channel with `despike` left at its default of ``False`` is not
-    despiked at all -- regardless of what its `despiking` holds -- and
-    so has no entry in the returned dict.
+    Parameters
+    ----------
+    table : str
+        The configuration table the key came from, e.g.
+        ``"process.channels"``; used only in the warning message.
+    name : str
+        The configuration key.
+
+    Returns
+    -------
+    ChannelVariable or None
+        The catalogued raw or derived variable named `name`, or ``None``
+        (after logging a warning) if `name` names no such variable.
+    """
+    variable = VARIABLES.get(name)
+    if isinstance(variable, RawVariable | DerivedVariable):
+        return variable
+    logger.warning(
+        "Ignoring [%s.%s]: %r is not a catalogued raw or derived variable.",
+        table,
+        name,
+        name,
+    )
+    return None
+
+
+def _raw_variable(table: str, name: str) -> RawVariable | None:
+    """Look up the raw variable a configuration key names.
+
+    Parameters
+    ----------
+    table : str
+        The configuration table the key came from, e.g.
+        ``"process.raw_channels"``; used only in the warning message.
+    name : str
+        The configuration key.
+
+    Returns
+    -------
+    RawVariable or None
+        The catalogued raw variable named `name`, or ``None`` (after
+        logging a warning) if `name` names no raw variable.
+    """
+    variable = VARIABLES.get(name)
+    if isinstance(variable, RawVariable):
+        return variable
+    logger.warning(
+        "Ignoring [%s.%s]: %r is not a catalogued raw variable.",
+        table,
+        name,
+        name,
+    )
+    return None
+
+
+DERIVED_OUTPUT_FLAGS: Mapping[str, DerivedVariable] = types.MappingProxyType(
+    {
+        "z": catalog.Z,
+        "practical_salinity": catalog.PRACTICAL_SALINITY,
+        "absolute_salinity": catalog.ABSOLUTE_SALINITY,
+        "conservative_temperature": catalog.CONSERVATIVE_TEMPERATURE,
+        "potential_density": catalog.DENSITY_ANOMALY,
+        "potential_temperature": catalog.POTENTIAL_TEMPERATURE,
+        "sound_speed": catalog.SPEED_OF_SOUND,
+        "density": catalog.SEA_WATER_DENSITY,
+        "spiciness": catalog.SPICINESS,
+        "freezing_point": catalog.FREEZING_POINT,
+        "thermal_expansion": catalog.THERMAL_EXPANSION_COEFFICIENT,
+        "haline_contraction": catalog.HALINE_CONTRACTION_COEFFICIENT,
+        "oxygen_concentration": catalog.OXYGEN_CONCENTRATION_FROM_SATURATION,
+    }
+)
+"""The derived variable each `DerivedVariablesSettings` field selects."""
+
+
+def _names(variables: Iterable[Variable]) -> list[str]:
+    """Return the names of `variables`, in order.
+
+    Parameters
+    ----------
+    variables : Iterable[Variable]
+        The variables to name.
+
+    Returns
+    -------
+    list[str]
+        Each variable's `name`.
+    """
+    return [variable.name for variable in variables]
+
+
+@dataclass(frozen=True, eq=False)
+class VariableSettings:
+    """`ProcessSettings`' per-variable settings, keyed by `Variable`.
+
+    The configuration file names variables by string; this is the same
+    information with every name already resolved to its catalog variable
+    (see `resolve_variable_settings`), so no code past settings
+    resolution looks anything up by name.
+
+    Attributes
+    ----------
+    read_channels : tuple[RawVariable, ...]
+        The raw variables to read from the ``.rsk`` file, or empty to read
+        every catalogued raw variable present (see
+        `ProcessSettings.read_channels`).
+    raw_channels : Mapping[RawVariable, RawChannelSettings]
+        Raw-channel processing settings for each configured raw variable
+        (see `ProcessSettings.raw_channels`).
+    despike : Mapping[ChannelVariable, DespikeSettings]
+        Fully resolved despike settings for every variable configured to
+        be despiked (see `ChannelSettings.despike`). A variable with no
+        entry is not despiked.
+    output_dtypes : Mapping[ChannelVariable, str]
+        Per-variable output dtype overrides (see
+        `ChannelSettings.output_dtype`).
+    default_output_dtype : str
+        The project-wide output dtype (see `ProcessSettings.output_dtype`).
+    derived_outputs : tuple[DerivedVariable, ...]
+        The derived variables to compute and write out, in
+        `DerivedVariablesSettings` field order (see
+        `DERIVED_OUTPUT_FLAGS`).
+    atmospheric_pressure : float
+        The atmospheric pressure, in dbar, subtracted to give sea pressure
+        (see `ProcessSettings.atmospheric_pressure`).
+    """
+
+    read_channels: tuple[RawVariable, ...]
+    raw_channels: Mapping[RawVariable, RawChannelSettings]
+    despike: Mapping[ChannelVariable, DespikeSettings]
+    output_dtypes: Mapping[ChannelVariable, str]
+    default_output_dtype: str
+    derived_outputs: tuple[DerivedVariable, ...]
+    atmospheric_pressure: float
+
+    def __repr__(self) -> str:
+        """Unambiguous representation, naming variables instead of dumping them.
+
+        Returns
+        -------
+        str
+            E.g. ``"VariableSettings(read_channels=[], raw_channels=[],
+            despike=['temperature'], ...)"``.
+        """
+        output_dtypes = {v.name: d for v, d in self.output_dtypes.items()}
+        return (
+            f"{type(self).__name__}("
+            f"read_channels={_names(self.read_channels)!r}, "
+            f"raw_channels={_names(self.raw_channels)!r}, "
+            f"despike={_names(self.despike)!r}, "
+            f"output_dtypes={output_dtypes!r}, "
+            f"default_output_dtype={self.default_output_dtype!r}, "
+            f"derived_outputs={_names(self.derived_outputs)!r}, "
+            f"atmospheric_pressure={self.atmospheric_pressure!r})"
+        )
+
+    def __str__(self) -> str:
+        """Concise, human-readable summary.
+
+        Returns
+        -------
+        str
+            E.g. ``"VariableSettings: 5 derived output(s), 1 despiked
+            variable(s)"``.
+        """
+        return (
+            f"{type(self).__name__}: {len(self.derived_outputs)} derived "
+            f"output(s), {len(self.despike)} despiked variable(s)"
+        )
+
+    def raw_channel_settings(self, variable: RawVariable) -> RawChannelSettings:
+        """Return `variable`'s raw-channel settings.
+
+        Parameters
+        ----------
+        variable : RawVariable
+            The raw variable to look up.
+
+        Returns
+        -------
+        RawChannelSettings
+            Its configured settings, or `RawChannelSettings`' defaults if
+            it has no entry.
+        """
+        return self.raw_channels.get(variable, RawChannelSettings())
+
+    def output_dtype(self, variable: ChannelVariable) -> str:
+        """Return the dtype `variable` is written as.
+
+        Parameters
+        ----------
+        variable : ChannelVariable
+            The variable to look up.
+
+        Returns
+        -------
+        str
+            Its `ChannelSettings.output_dtype` override if set, else
+            `default_output_dtype`.
+        """
+        return self.output_dtypes.get(variable, self.default_output_dtype)
+
+
+def resolve_variable_settings(
+    process_settings: ProcessSettings,
+) -> VariableSettings:
+    """Resolve every variable name in `process_settings` to its variable.
+
+    This is the one place `ProcessSettings`' string keys are translated
+    into catalog variables (see `ctd_processing.variables.catalog`).
+
+    Despike settings are resolved here too: for each
+    `process_settings.channels` entry whose `despike` is ``True``, its
+    `despiking`'s non-``None`` override fields are deep-merged onto
+    `process_settings.despiking` (the project-wide defaults) and
+    validated -- the same override mechanism `resolve_process_settings`
+    uses for instrument/deployment overrides, applied one level deeper. A
+    channel with `despike` left at ``False`` is not despiked at all,
+    regardless of what its `despiking` holds.
+
+    A `raw_channels` key that is not a catalogued raw variable, or a
+    `channels` key that is not a catalogued raw or derived variable, is
+    ignored with a warning naming it.
 
     Parameters
     ----------
     process_settings : ProcessSettings
-        Settings providing `despiking` (the project-wide defaults) and
-        `channels` (each channel's despike enablement/overrides).
+        The resolved settings for one deployment (see
+        `resolve_process_settings`).
 
     Returns
     -------
-    dict[str, DespikeSettings]
-        The resolved, validated despike settings, keyed by channel.
+    VariableSettings
+        The same settings, keyed by variable.
 
     Raises
     ------
+    ValueError
+        If `process_settings.read_channels` names anything that is not a
+        catalogued raw variable -- unlike the other tables, it is an
+        explicit request for data, so a bad name is an error.
     pydantic.ValidationError
-        If a channel's merged override does not form valid
+        If a channel's merged despike override does not form valid
         `DespikeSettings`.
     """
+    read_channels = []
+    for name in process_settings.read_channels:
+        variable = VARIABLES.get(name)
+        if not isinstance(variable, RawVariable):
+            raise ValueError(
+                f"process.read_channels: {name!r} is not a catalogued raw "
+                "variable."
+            )
+        read_channels.append(variable)
+
+    raw_channels: dict[RawVariable, RawChannelSettings] = {}
+    for name, raw_settings in process_settings.raw_channels.items():
+        raw = _raw_variable("process.raw_channels", name)
+        if raw is not None:
+            raw_channels[raw] = raw_settings
+
     base = process_settings.despiking.model_dump(mode="json")
-    resolved: dict[str, DespikeSettings] = {}
+    despike: dict[ChannelVariable, DespikeSettings] = {}
+    output_dtypes: dict[ChannelVariable, str] = {}
     for name, channel_settings in process_settings.channels.items():
-        if not channel_settings.despike:
+        variable = _channel_variable("process.channels", name)
+        if variable is None:
             continue
-        override = channel_settings.despiking.model_dump(
-            mode="json", exclude_none=True
-        )
-        resolved[name] = DespikeSettings.model_validate(
-            _deep_merge(base, override)
-        )
-    return resolved
+        if channel_settings.output_dtype:
+            output_dtypes[variable] = channel_settings.output_dtype
+        if channel_settings.despike:
+            override = channel_settings.despiking.model_dump(
+                mode="json", exclude_none=True
+            )
+            despike[variable] = DespikeSettings.model_validate(
+                _deep_merge(base, override)
+            )
+
+    flags = process_settings.derived_variables
+    derived_outputs = tuple(
+        DERIVED_OUTPUT_FLAGS[field]
+        for field in type(flags).model_fields
+        if getattr(flags, field)
+    )
+
+    return VariableSettings(
+        read_channels=tuple(read_channels),
+        raw_channels=types.MappingProxyType(raw_channels),
+        despike=types.MappingProxyType(despike),
+        output_dtypes=types.MappingProxyType(output_dtypes),
+        default_output_dtype=process_settings.output_dtype,
+        derived_outputs=derived_outputs,
+        atmospheric_pressure=process_settings.atmospheric_pressure,
+    )
 
 
 _BIN_METHOD_SETTINGS: dict[BinMethod, type[BaseModel]] = {
@@ -1786,46 +2038,44 @@ _BIN_METHOD_SETTINGS: dict[BinMethod, type[BaseModel]] = {
     "biweight": BiweightSettings,
 }
 
+type ResolvedBinMethod = tuple[BinMethod, BaseModel | None]
+"""A bin-averaging method and its resolved settings (``None`` if none)."""
 
-def resolve_bin_method(
-    settings: BinSettings, channel: str
-) -> tuple[BinMethod, BaseModel | None]:
+
+def _resolve_bin_method(
+    settings: BinSettings, channel_settings: BinChannelSettings | None
+) -> ResolvedBinMethod:
     """Resolve one channel's bin-averaging method and its settings.
 
-    Looks up `channel` in `settings.channels`; if present and its
-    `BinChannelSettings.method` is set, that override wins, else
-    `settings.method` (the project-wide default) applies -- every
-    channel resolves to *some* method, unlike despike settings, which a
-    channel may opt out of entirely. If the resolved method takes
-    settings (every method except ``"mean"`` and ``"median"``, which
-    take none), deep-merges that channel's non-``None`` override fields
-    for that method onto the project-wide defaults for the same method
-    and validates the result -- the same override mechanism
-    `resolve_despike_settings` uses, generalized to a method-dependent
-    field name.
+    If `channel_settings` is given and its `BinChannelSettings.method` is
+    set, that override wins, else `settings.method` (the project-wide
+    default) applies -- every channel resolves to *some* method, unlike
+    despike settings, which a channel may opt out of entirely. If the
+    resolved method takes settings (every method except ``"mean"`` and
+    ``"median"``), deep-merges `channel_settings`' non-``None`` override
+    fields for that method onto the project-wide defaults for the same
+    method and validates the result.
 
     Parameters
     ----------
     settings : BinSettings
         Settings providing the project-wide `BinSettings.method` and
-        per-method defaults, plus `BinSettings.channels` (each channel's
-        method override).
-    channel : str
-        The channel key to resolve, e.g. ``"practical_salinity"``.
+        per-method defaults.
+    channel_settings : BinChannelSettings or None
+        The channel's own overrides, or ``None`` if it has none.
 
     Returns
     -------
-    tuple[BinMethod, pydantic.BaseModel or None]
+    ResolvedBinMethod
         The resolved method, and its resolved settings -- ``None`` for
         ``"mean"``/``"median"``, which take no parameters.
 
     Raises
     ------
     pydantic.ValidationError
-        If the channel's merged override does not form valid settings
-        for the resolved method.
+        If the merged override does not form valid settings for the
+        resolved method.
     """
-    channel_settings = settings.channels.get(channel)
     method = settings.method
     if channel_settings is not None and channel_settings.method is not None:
         method = channel_settings.method
@@ -1843,28 +2093,110 @@ def resolve_bin_method(
     return method, settings_type.model_validate(base)
 
 
-def resolve_output_dtype(process_settings: ProcessSettings, name: str) -> str:
-    """Resolve the effective output dtype for one channel.
+@dataclass(frozen=True, eq=False)
+class BinVariableSettings:
+    """`BinSettings`' per-variable settings, keyed by `Variable`.
+
+    See `resolve_bin_variable_settings`.
+
+    Attributes
+    ----------
+    channel : ChannelVariable
+        The variable to bin by (see `BinSettings.channel`).
+    methods : Mapping[ChannelVariable, ResolvedBinMethod]
+        The resolved method of every variable with a `BinSettings.channels`
+        override.
+    default_method : ResolvedBinMethod
+        The resolved project-wide method, used for every other variable.
+    """
+
+    channel: ChannelVariable
+    methods: Mapping[ChannelVariable, ResolvedBinMethod]
+    default_method: ResolvedBinMethod
+
+    def __repr__(self) -> str:
+        """Unambiguous representation.
+
+        Returns
+        -------
+        str
+            E.g. ``"BinVariableSettings(channel='z', methods={},
+            default_method='huber')"``.
+        """
+        methods = {v.name: m for v, (m, _) in self.methods.items()}
+        return (
+            f"{type(self).__name__}(channel={self.channel.name!r}, "
+            f"methods={methods!r}, default_method={self.default_method[0]!r})"
+        )
+
+    def __str__(self) -> str:
+        """Concise, human-readable summary.
+
+        Returns
+        -------
+        str
+            E.g. ``"BinVariableSettings: bin by z, default method huber"``.
+        """
+        return (
+            f"{type(self).__name__}: bin by {self.channel.name}, default "
+            f"method {self.default_method[0]}"
+        )
+
+    def method(self, variable: ChannelVariable) -> ResolvedBinMethod:
+        """Return the bin-averaging method and settings for `variable`.
+
+        Parameters
+        ----------
+        variable : ChannelVariable
+            The variable to look up.
+
+        Returns
+        -------
+        ResolvedBinMethod
+            Its override if configured, else `default_method`.
+        """
+        return self.methods.get(variable, self.default_method)
+
+
+def resolve_bin_variable_settings(settings: BinSettings) -> BinVariableSettings:
+    """Resolve every variable name in `settings` to its variable.
 
     Parameters
     ----------
-    process_settings : ProcessSettings
-        Settings providing `output_dtype` (the project-wide default) and
-        `channels` (each channel's own override, if any).
-    name : str
-        The channel's key in `process_settings.channels`/
-        `ctd_processing.process.dataset.Dataset.channels`.
+    settings : BinSettings
+        The bin settings to resolve.
 
     Returns
     -------
-    str
-        `name`'s `ChannelSettings.output_dtype` if set, else
-        `process_settings.output_dtype`, the project-wide default.
+    BinVariableSettings
+        The same settings, keyed by variable. A `settings.channels` key
+        that is not a catalogued raw or derived variable is ignored with a
+        warning naming it.
+
+    Raises
+    ------
+    ValueError
+        If `settings.channel` is not a catalogued raw or derived variable.
+    pydantic.ValidationError
+        If a channel's merged override does not form valid settings for
+        its resolved method.
     """
-    channel_settings = process_settings.channels.get(name)
-    if channel_settings is not None and channel_settings.output_dtype:
-        return channel_settings.output_dtype
-    return process_settings.output_dtype
+    channel = VARIABLES.get(settings.channel)
+    if not isinstance(channel, RawVariable | DerivedVariable):
+        raise ValueError(
+            f"bin.channel: {settings.channel!r} is not a catalogued raw or "
+            "derived variable."
+        )
+    methods: dict[ChannelVariable, ResolvedBinMethod] = {}
+    for name, channel_settings in settings.channels.items():
+        variable = _channel_variable("bin.channels", name)
+        if variable is not None:
+            methods[variable] = _resolve_bin_method(settings, channel_settings)
+    return BinVariableSettings(
+        channel=channel,
+        methods=types.MappingProxyType(methods),
+        default_method=_resolve_bin_method(settings, None),
+    )
 
 
 def _validate_declared_overrides(settings: Settings) -> None:
@@ -1874,8 +2206,8 @@ def _validate_declared_overrides(settings: Settings) -> None:
     onto `settings.process` and validated on its own -- independently of
     every other entry -- so a typo'd or invalid override fails fast at
     config-load time rather than only when that specific instrument or
-    deployment is later processed. `channels.*.despiking` overrides are
-    additionally expanded via `resolve_despike_settings`, so a bad
+    deployment is later processed. Each override is additionally resolved
+    via `resolve_variable_settings`, so a bad
     per-channel despike override (e.g. an even `reference_window_length`)
     also fails here rather than at first use. This does not validate
     every instrument x deployment combination (which one recorded which
@@ -1901,7 +2233,7 @@ def _validate_declared_overrides(settings: Settings) -> None:
             resolved = resolve_process_settings(
                 settings, serial_number=serial_number
             )
-            resolve_despike_settings(resolved)
+            resolve_variable_settings(resolved)
         except ValidationError as exc:
             exc.add_note(f"in [instruments.{serial_number}.process]")
             raise
@@ -1909,7 +2241,7 @@ def _validate_declared_overrides(settings: Settings) -> None:
     for stem in settings.deployments:
         try:
             resolved = resolve_process_settings(settings, stem=stem)
-            resolve_despike_settings(resolved)
+            resolve_variable_settings(resolved)
         except ValidationError as exc:
             exc.add_note(f"in [deployments.{stem}.process]")
             raise

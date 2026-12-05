@@ -65,20 +65,32 @@
 # at ERROR level and above to. Resolved the same way as log_file.
 # error_log_file = "ctd_processing.error.log"
 
-# read_channels (optional, default: []): restrict which channels are
-# extracted from a deployment's raw .rsk data to exactly these RBR
-# channel names -- the names the data is actually saved under on the
-# instrument (e.g. "temperature", "conductivity"), NOT the short
-# post-processing keys used in [process.raw_channels.<name>] below (e.g.
-# RBR's "conductivity" becomes the key "electrical_conductivity" there).
-# Applied while reading the .rsk file, before any other processing step,
-# so an excluded channel is never read into memory at all. If a
-# requested channel is not present in the deployment (unrecognized, or
-# reported by the instrument but not logged in this schedule), that is
+# Channel names. Every channel name in this file -- read_channels,
+# [process.raw_channels.<name>], [process.channels.<name>], bin.channel
+# and [bin.channels.<name>] -- is a variable name from the package's
+# variable catalog (see the documentation's variable catalog table), the
+# same name the variable is written under in output files, e.g.
+# "temperature", "electrical_conductivity", "sea_pressure",
+# "practical_salinity". A name that is not in the catalog is reported
+# with a warning and ignored. Only the catalog's raw variables -- those
+# measured by an RBR sensor -- are ever read from a .rsk file; channels
+# Ruskin derived itself (e.g. its salinity, sea pressure or depth) are
+# never read, and are instead recomputed here where configured.
+
+# read_channels (optional, default: []): restrict which raw variables
+# are extracted from a deployment's .rsk data to exactly these catalog
+# names (e.g. "temperature", "electrical_conductivity",
+# "absolute_pressure"). Each must be a catalogued raw variable -- a
+# derived variable such as "sea_pressure" is computed, not read, and is
+# an error here. Applied while reading the .rsk file, before any other
+# processing step, so an excluded channel is never read into memory at
+# all. If a requested variable is not present in the deployment, that is
 # an error, not a silent skip. Left unset (the default empty list),
-# every channel with data present is extracted.
+# every catalogued raw variable with data present is extracted.
+# absolute_pressure is always needed, since sea_pressure (and so profile
+# detection) is computed from it.
 # [process]
-# read_channels = ["temperature", "conductivity", "sea_pressure"]
+# read_channels = ["temperature", "electrical_conductivity", "absolute_pressure"]
 
 # start_time, end_time (optional, default: unset): restrict the deployment
 # to samples at or after start_time and/or at or before end_time --
@@ -96,9 +108,9 @@
 
 # [process.raw_channels.<name>] sections are optional and configure
 # per-channel processing of the *raw* channels built from a deployment's
-# .rsk data. <name> is the short identifier a channel is stored under in
-# the built dataset -- e.g. "temperature" -- not the raw
-# pyrsktools field name and not the full CF standard_name. A channel with
+# .rsk data. <name> is a catalogued raw variable's name -- e.g. "temperature",
+# "electrical_conductivity" -- not the pyrsktools channel name and not
+# the full CF standard_name. A channel with
 # no section here just uses the defaults below. Section names depend on
 # which channels your instrument reports; the example below is
 # illustrative, not required.
@@ -126,17 +138,13 @@
 
 # [process] settings not scoped to a single raw channel.
 
-# atmospheric_pressure (optional, default: unset): constant atmospheric
+# atmospheric_pressure (default: 10.1325): constant atmospheric
 # pressure, in dbar, subtracted from the absolute_pressure channel to
-# (re)compute sea_pressure, overwriting any sea_pressure channel already
-# present. Unset (the default) means the dataset's own sea_pressure
-# channel is trusted and used as-is instead -- RBR's Ruskin software
-# commonly derives sea_pressure itself from absolute_pressure and a
-# per-deployment atmospheric reference before the .rsk file is even
-# read, so there is normally nothing to recompute. With this left unset,
-# it is an error for a deployment to have no sea_pressure channel at
-# all. Set this to force a specific atmospheric pressure instead, e.g.
-# ``10.1325`` for the standard atmosphere.
+# compute sea_pressure. sea_pressure is always computed this way -- any
+# sea_pressure Ruskin stored in the .rsk file is never read. The default
+# is the standard atmosphere; override it per instrument or deployment
+# (see [instruments.*]/[deployments.*] below) to use a measured
+# reference. The value used is recorded in each output file's metadata.
 # [process]
 # atmospheric_pressure = 10.1325
 
@@ -352,16 +360,15 @@
 # [process.derived_variables] configures which TEOS-10 derived variables
 # (computed via gsw) are attached to each profile, right after a position
 # has been attached to it (see [process.geolocation] above) and before it
-# is written out. Every quantity is derived from the profile's
-# electrical_conductivity, temperature, and
-# sea_pressure channels, plus its latitude/longitude. Disabling a field
-# only omits that channel from the output -- the underlying practical/
-# absolute salinity and conservative temperature chain is always computed
-# internally regardless, since later quantities depend on it. A channel
-# already present under one of these keys (e.g. an instrument's own
-# onboard-computed practical_salinity/absolute_salinity/density_anomaly)
-# is overwritten, since the recomputed value incorporates whatever
-# upstream raw-channel/CT-lag corrections were applied.
+# is written out. Variables are computed on demand: only the enabled
+# outputs and whatever they depend on are computed, and only the inputs
+# they need are required. E.g. with only z enabled, no conductivity or
+# temperature is needed and no salinity is computed; with only
+# potential_density enabled, practical/absolute salinity and
+# conservative temperature are computed internally but not written out.
+# With every field disabled, nothing is computed. Ruskin's own derived
+# channels are never read, so every derived value here incorporates
+# whatever upstream raw-channel/CT-lag corrections were applied.
 #
 # [process.derived_variables]
 
@@ -486,10 +493,10 @@
 
 # [process.channels.<name>] sections are optional and configure
 # per-channel output settings: despiking and output precision. <name>
-# uses the same key namespace as [process.raw_channels.<name>] above:
-# raw channels (e.g. "temperature") and derived-variable channels (e.g.
-# "practical_salinity", matching [process.derived_variables]'s output
-# keys) share one namespace. A channel with no section here is not
+# is a catalogued raw or derived variable's name: raw variables (e.g.
+# "temperature") and derived variables (e.g. "practical_salinity",
+# "density_anomaly" -- the names [process.derived_variables]'s outputs
+# are written under) share the one catalog namespace. A channel with no section here is not
 # despiked and is written in output_dtype's project-wide default below.
 #
 # despike (default: false): whether to despike this channel, using
@@ -536,9 +543,9 @@
 #
 # [bin]
 
-# channel (default: "z"): the channel key to bin by. Any key valid in a
-# profile's channels, e.g. "z" (height, meters, negative in the ocean) or
-# "sea_pressure".
+# channel (default: "z"): the catalog variable to bin by. Any raw or
+# derived variable present in every profile, e.g. "z" (height, meters,
+# negative in the ocean) or "sea_pressure".
 # channel = "z"
 
 # step (default: 1.0): bin edge spacing, in channel's units. May be
