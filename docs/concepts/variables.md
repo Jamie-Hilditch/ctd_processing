@@ -45,7 +45,7 @@ There are four kinds of variable:
 | `pressure_gauge_temperature` | `degree_C` | — | `pressure_gauge_temperature` |
 | `bottom_pressure_recorder_pressure` | `dbar` | `sea_water_pressure_at_sea_floor` | `bpr_pressure` |
 | `bottom_pressure_recorder_internal_temperature` | `degree_C` | — | `bpr_temperature` |
-| `barometer_atmospheric_pressure` | `dbar` | `air_pressure` | `barometer_pressure` |
+| `barometer_pressure` | `dbar` | — | `barometer_pressure` |
 | `barometer_internal_temperature` | `degree_C` | — | `barometer_temperature` |
 | `chlorophyll_fluorescence_raw_counts` | `count` | — | `chlorophyll` |
 | `optical_backscatter_raw_counts` | `count` | — | `backscatter` |

@@ -202,12 +202,17 @@ BOTTOM_PRESSURE_RECORDER_INTERNAL_TEMPERATURE = RawVariable(
     source_name="bpr_temperature",
     source_units=_DEGREES_C,
 )
+# The RBRquartz3 BPR|zero's reference barometer measures the air *inside the
+# instrument housing* (the A-zero-A drift reference: a valve periodically
+# switches the Digiquartz gauge between seawater and the housing), not the
+# ambient atmosphere, so it carries no CF standard_name (``air_pressure``
+# would be wrong) and is unrelated to the `ATMOSPHERIC_PRESSURE_REFERENCE`
+# used for sea pressure.
 BAROMETER_PRESSURE = RawVariable(
-    name="barometer_atmospheric_pressure",
+    name="barometer_pressure",
     cf_metadata=CFMetadata(
         units="dbar",
-        long_name="Barometer atmospheric pressure",
-        standard_name="air_pressure",
+        long_name="Reference barometer pressure inside the instrument housing",
     ),
     source_name="barometer_pressure",
     source_units=frozenset({"dbar"}),
@@ -215,7 +220,7 @@ BAROMETER_PRESSURE = RawVariable(
 BAROMETER_INTERNAL_TEMPERATURE = RawVariable(
     name="barometer_internal_temperature",
     cf_metadata=CFMetadata(
-        units="degree_C", long_name="Barometer internal temperature"
+        units="degree_C", long_name="Reference barometer internal temperature"
     ),
     source_name="barometer_temperature",
     source_units=_DEGREES_C,

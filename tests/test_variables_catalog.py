@@ -169,6 +169,14 @@ def test_kinds_are_as_declared() -> None:
             "Chlorophyll fluorescence (raw counts)",
             None,
         ),
+        # The BPR|zero reference barometer reads the air inside the housing,
+        # not the atmosphere: no air_pressure standard_name.
+        (
+            "barometer_pressure",
+            "barometer_pressure",
+            "Reference barometer pressure inside the instrument housing",
+            None,
+        ),
     ],
 )
 def test_raw_variable_names_and_cf_metadata(
