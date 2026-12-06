@@ -10,7 +10,7 @@ everywhere outside the code: in `config.toml` (`read_channels`,
 in `config.toml` that is not listed here is reported with a warning and
 ignored.
 
-There are three kinds of variable:
+There are four kinds of variable:
 
 - **Raw** variables are measured by an RBR sensor, and are the only
   channels ever read from a `.rsk` file. Channels Ruskin derived itself
@@ -26,6 +26,13 @@ There are three kinds of variable:
   and only the inputs they need are required. An intermediate that is not
   itself enabled is computed but never written out. `sea_pressure` is always
   computed, for the whole deployment, before profiles are identified.
+- **Read-or-derive** variables are either read from the `.rsk` file or
+  derived, as configured per deployment: read only if they have a
+  `[process.raw_channels.<name>]` table, derived only if their
+  `[process.derived_variables]` flag is on, and otherwise skipped (the
+  default) — never read, even if the file contains them. Declaring one
+  both read and derived is an error. A value is only ever derived from a
+  measured one, so the derivation's own read-or-derive input must be read.
 
 ## Raw variables
 
@@ -40,8 +47,6 @@ There are three kinds of variable:
 | `bottom_pressure_recorder_internal_temperature` | `degree_C` | — | `bpr_temperature` |
 | `barometer_atmospheric_pressure` | `dbar` | `air_pressure` | `barometer_pressure` |
 | `barometer_internal_temperature` | `degree_C` | — | `barometer_temperature` |
-| `dissolved_oxygen_concentration` | `umol L-1` | `mole_concentration_of_dissolved_molecular_oxygen_in_sea_water` | `dissolved_o2_concentration` |
-| `dissolved_oxygen_saturation` | `percent` | `fractional_saturation_of_oxygen_in_sea_water` | `dissolved_o2_saturation` |
 | `chlorophyll_fluorescence_raw_counts` | `count` | — | `chlorophyll` |
 | `optical_backscatter_raw_counts` | `count` | — | `backscatter` |
 | `phycoerythrin_fluorescence_raw_counts` | `count` | — | `phycoerythrin` |
@@ -54,6 +59,22 @@ There are three kinds of variable:
 | `latitude` | `degrees_north` | `latitude` | `[process.geolocation]` |
 | `longitude` | `degrees_east` | `longitude` | `[process.geolocation]` |
 | `atmospheric_pressure` | `dbar` | `air_pressure` | `process.atmospheric_pressure` |
+
+## Read-or-derive variables
+
+| Name | Units | `standard_name` | RBR channel (read) | Derived from | `[process.derived_variables]` flag |
+|---|---|---|---|---|---|
+| `dissolved_oxygen_concentration` | `umol L-1` | `mole_concentration_of_dissolved_molecular_oxygen_in_sea_water` | `dissolved_o2_concentration` | `dissolved_oxygen_saturation`, `oxygen_solubility`, `density_anomaly` | `dissolved_oxygen_concentration` |
+| `dissolved_oxygen_saturation` | `percent` | `fractional_saturation_of_oxygen_in_sea_water` | `dissolved_o2_saturation` | `dissolved_oxygen_concentration`, `oxygen_solubility`, `density_anomaly` | `dissolved_oxygen_saturation` |
+
+Both oxygen variables are per unit volume, as the optode logs them.
+`gsw.O2sol` gives solubility per unit mass, so the conversion multiplies
+by potential density, `(density_anomaly + 1000) / 1000` kg/L (density at
+0 dbar, since volumetric solubility refers to water at the surface). This
+agrees with pyrsktools' Weiss (1970) and Garcia & Gordon (1992)
+conversions to within about 0.1%. An optode that logs concentration has
+salinity compensation applied by its firmware (salinity 35 if it has no
+CTD), which is not undone.
 
 ## Derived variables
 
@@ -73,13 +94,14 @@ There are three kinds of variable:
 | `thermal_expansion_coefficient` | `K-1` | — | `absolute_salinity`, `conservative_temperature`, `sea_pressure` | `thermal_expansion` |
 | `haline_contraction_coefficient` | `kg g-1` | — | `absolute_salinity`, `conservative_temperature`, `sea_pressure` | `haline_contraction` |
 | `oxygen_solubility` | `umol kg-1` | — | `absolute_salinity`, `conservative_temperature`, `sea_pressure`, `longitude`, `latitude` | intermediate only |
-| `oxygen_concentration_from_saturation` | `umol kg-1` | `mole_concentration_of_dissolved_molecular_oxygen_in_sea_water` | `oxygen_solubility`, `dissolved_oxygen_saturation` | `oxygen_concentration` |
+| `oxygen_per_unit_mass` | `umol kg-1` | `moles_of_oxygen_per_unit_mass_in_sea_water` | `dissolved_oxygen_concentration`, `density_anomaly` | `oxygen_per_unit_mass` |
 
 ## Adding a variable
 
 Supporting a new sensor or derived quantity is one entry in
 `ctd_processing/variables/catalog.py` — a `RawVariable` for a quantity an
 RBR sensor measures, a `DerivedVariable` for one computed from others —
+or a `MaybeRawVariable` for one that is read or derived as configured —
 plus, for a derived variable that should be selectable as an output, a
 `[process.derived_variables]` flag mapped to it in
 `ctd_processing.config.DERIVED_OUTPUT_FLAGS`. Nothing else changes.

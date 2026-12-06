@@ -76,7 +76,7 @@ def read_netcdf(path: Path) -> Dataset:
     every other data variable becomes a `Channel` keyed by the catalog
     variable of that name (see
     `ctd_processing.process.file_variables.channel_variable_for_name`; a
-    name that is not a catalogued raw or derived variable is skipped with a
+    name that is not a catalogued channel variable is skipped with a
     warning), and each variable's/the file's attributes become that
     `Channel`'s/the `Dataset`'s `metadata` and `history` (see
     `ctd_processing.cf_attrs.pop_history`), minus the CF attributes that

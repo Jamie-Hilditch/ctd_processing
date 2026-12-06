@@ -14,7 +14,6 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
-    ValidationError,
     field_validator,
     model_validator,
 )
@@ -29,8 +28,13 @@ from ctd_processing.variables.catalog import VARIABLES
 from ctd_processing.variables.model import (
     ChannelVariable,
     DerivedVariable,
+    MaybeRawVariable,
     RawVariable,
+    ReadableVariable,
+    Sources,
+    UnsatisfiedDependency,
     Variable,
+    resolve,
 )
 
 logger = logging.getLogger(__name__)
@@ -462,6 +466,15 @@ class DerivedVariablesSettings(BaseModel):
     by the fields that use it. Disabling every field skips derived
     variables entirely.
 
+    `dissolved_oxygen_concentration` and `dissolved_oxygen_saturation` are
+    read-or-derive variables (see
+    `ctd_processing.variables.model.MaybeRawVariable`): each is read from
+    the ``.rsk`` file only when declared raw (it has a
+    `ProcessSettings.raw_channels` entry), derived only when its field
+    here is enabled, and otherwise skipped. Declaring one both raw and
+    derived is an error, as is enabling an output whose inputs are
+    neither read nor derived (see `resolve_variable_settings`).
+
     Attributes
     ----------
     z : bool
@@ -514,15 +527,23 @@ class DerivedVariablesSettings(BaseModel):
         (`gsw.beta`), added under ``"haline_contraction_coefficient"``.
         No CF standard name exists for this quantity. Defaults to
         ``False``.
-    oxygen_concentration : bool
-        Whether to derive an oxygen concentration from a measured
-        ``dissolved_oxygen_saturation`` channel and the oxygen
-        solubility at 100% air-sea equilibrium (`gsw.O2sol`), added
-        under ``"oxygen_concentration_from_saturation"``. Requires a
-        ``dissolved_oxygen_saturation`` channel, which not every
-        instrument records: if enabled and a profile has none,
-        `ctd_processing.process.derived_variables.compute_variables`
-        raises ``ValueError`` naming it. Defaults to ``False``.
+    dissolved_oxygen_concentration : bool
+        Whether to derive dissolved oxygen concentration, in umol/L, from
+        the measured ``dissolved_oxygen_saturation`` and the oxygen
+        solubility at 100% air-sea equilibrium (`gsw.O2sol`), added under
+        ``"dissolved_oxygen_concentration"``. Requires
+        ``dissolved_oxygen_saturation`` to be declared raw. Defaults to
+        ``False``.
+    dissolved_oxygen_saturation : bool
+        Whether to derive dissolved oxygen saturation, in percent, from
+        the measured ``dissolved_oxygen_concentration``, added under
+        ``"dissolved_oxygen_saturation"``. Requires
+        ``dissolved_oxygen_concentration`` to be declared raw. Defaults to
+        ``False``.
+    oxygen_per_unit_mass : bool
+        Whether to compute dissolved oxygen per unit mass, in umol/kg,
+        from ``dissolved_oxygen_concentration`` (read or derived), added
+        under ``"oxygen_per_unit_mass"``. Defaults to ``False``.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -539,7 +560,9 @@ class DerivedVariablesSettings(BaseModel):
     freezing_point: bool = False
     thermal_expansion: bool = False
     haline_contraction: bool = False
-    oxygen_concentration: bool = False
+    dissolved_oxygen_concentration: bool = False
+    dissolved_oxygen_saturation: bool = False
+    oxygen_per_unit_mass: bool = False
 
 
 RejectionMethod = Literal[
@@ -901,7 +924,8 @@ class ProcessSettings(BaseModel):
         `Dataset` (see `ctd_processing.process.build.build_dataset`),
         before any other processing step, so a variable excluded here is
         never read into memory at all. Naming anything that is not a
-        catalogued raw variable, or a raw variable the deployment did not
+        catalogued raw variable or a read-or-derive variable declared raw
+        (see `raw_channels`), or a variable the deployment did not
         record, is an error. Defaults to an empty list, meaning every
         catalogued raw variable present in the file is read.
     start_time : datetime.datetime or None
@@ -925,11 +949,15 @@ class ProcessSettings(BaseModel):
     raw_channels : dict[str, RawChannelSettings]
         Per-raw-variable processing settings, keyed by the raw variable's
         catalog name (e.g. ``"temperature"`` -- see
-        `ctd_processing.variables.catalog`). A variable needs no entry
-        here at all; an absent entry just means `RawChannelSettings`'s
-        defaults apply to it. A key that is not a catalogued raw variable
-        is ignored with a warning (see `resolve_variable_settings`).
-        Defaults to an empty dict.
+        `ctd_processing.variables.catalog`). A raw variable needs no
+        entry here at all; an absent entry just means
+        `RawChannelSettings`'s defaults apply to it. A read-or-derive
+        variable (e.g. ``"dissolved_oxygen_saturation"``) is different:
+        it is read only if it has an entry here -- an empty table is
+        enough -- and otherwise skipped or derived (see
+        `DerivedVariablesSettings`). A key that is not a catalogued raw or
+        read-or-derive variable is ignored with a warning (see
+        `resolve_variable_settings`). Defaults to an empty dict.
     atmospheric_pressure : float
         Constant atmospheric pressure, in dbar, subtracted from the
         `absolute_pressure` channel to compute `sea_pressure` (see
@@ -1380,7 +1408,7 @@ class BinSettings(BaseModel):
     channels : dict[str, BinChannelSettings]
         Per-channel bin-averaging method overrides, keyed the same way
         as `ProcessSettings.channels` (see `BinChannelSettings`); a key
-        that is not a catalogued raw or derived variable is ignored with
+        that is not a catalogued channel variable is ignored with
         a warning. A channel needs no entry here at all; an absent entry
         just means it inherits `method` and every project-wide
         per-method setting unchanged. Defaults to an empty dict.
@@ -1746,14 +1774,15 @@ def _channel_variable(table: str, name: str) -> ChannelVariable | None:
     Returns
     -------
     ChannelVariable or None
-        The catalogued raw or derived variable named `name`, or ``None``
-        (after logging a warning) if `name` names no such variable.
+        The catalogued raw, derived or read-or-derive variable named
+        `name`, or ``None`` (after logging a warning) if `name` names no
+        such variable.
     """
     variable = VARIABLES.get(name)
-    if isinstance(variable, RawVariable | DerivedVariable):
+    if isinstance(variable, RawVariable | DerivedVariable | MaybeRawVariable):
         return variable
     logger.warning(
-        "Ignoring [%s.%s]: %r is not a catalogued raw or derived variable.",
+        "Ignoring [%s.%s]: %r is not a catalogued channel variable.",
         table,
         name,
         name,
@@ -1761,8 +1790,8 @@ def _channel_variable(table: str, name: str) -> ChannelVariable | None:
     return None
 
 
-def _raw_variable(table: str, name: str) -> RawVariable | None:
-    """Look up the raw variable a configuration key names.
+def _raw_variable(table: str, name: str) -> ReadableVariable | None:
+    """Look up the readable variable a configuration key names.
 
     Parameters
     ----------
@@ -1774,15 +1803,16 @@ def _raw_variable(table: str, name: str) -> RawVariable | None:
 
     Returns
     -------
-    RawVariable or None
-        The catalogued raw variable named `name`, or ``None`` (after
-        logging a warning) if `name` names no raw variable.
+    ReadableVariable or None
+        The catalogued raw or read-or-derive variable named `name`, or
+        ``None`` (after logging a warning) if `name` names neither.
     """
     variable = VARIABLES.get(name)
-    if isinstance(variable, RawVariable):
+    if isinstance(variable, RawVariable | MaybeRawVariable):
         return variable
     logger.warning(
-        "Ignoring [%s.%s]: %r is not a catalogued raw variable.",
+        "Ignoring [%s.%s]: %r is not a catalogued raw or read-or-derive "
+        "variable.",
         table,
         name,
         name,
@@ -1790,7 +1820,10 @@ def _raw_variable(table: str, name: str) -> RawVariable | None:
     return None
 
 
-DERIVED_OUTPUT_FLAGS: Mapping[str, DerivedVariable] = types.MappingProxyType(
+type DerivedOutput = DerivedVariable | MaybeRawVariable
+"""A variable a `DerivedVariablesSettings` field can select."""
+
+DERIVED_OUTPUT_FLAGS: Mapping[str, DerivedOutput] = types.MappingProxyType(
     {
         "z": catalog.Z,
         "practical_salinity": catalog.PRACTICAL_SALINITY,
@@ -1804,10 +1837,22 @@ DERIVED_OUTPUT_FLAGS: Mapping[str, DerivedVariable] = types.MappingProxyType(
         "freezing_point": catalog.FREEZING_POINT,
         "thermal_expansion": catalog.THERMAL_EXPANSION_COEFFICIENT,
         "haline_contraction": catalog.HALINE_CONTRACTION_COEFFICIENT,
-        "oxygen_concentration": catalog.OXYGEN_CONCENTRATION_FROM_SATURATION,
+        "dissolved_oxygen_concentration": (
+            catalog.DISSOLVED_OXYGEN_CONCENTRATION
+        ),
+        "dissolved_oxygen_saturation": catalog.DISSOLVED_OXYGEN_SATURATION,
+        "oxygen_per_unit_mass": catalog.OXYGEN_PER_UNIT_MASS,
     }
 )
-"""The derived variable each `DerivedVariablesSettings` field selects."""
+"""The variable each `DerivedVariablesSettings` field selects.
+
+A field selecting a `MaybeRawVariable` also decides that it is derived
+rather than read (see `VariableSettings.sources`).
+"""
+
+_FLAG_FOR: Mapping[DerivedOutput, str] = types.MappingProxyType(
+    {variable: flag for flag, variable in DERIVED_OUTPUT_FLAGS.items()}
+)
 
 
 def _names(variables: Iterable[Variable]) -> list[str]:
@@ -1837,13 +1882,13 @@ class VariableSettings:
 
     Attributes
     ----------
-    read_channels : tuple[RawVariable, ...]
-        The raw variables to read from the ``.rsk`` file, or empty to read
-        every catalogued raw variable present (see
-        `ProcessSettings.read_channels`).
-    raw_channels : Mapping[RawVariable, RawChannelSettings]
-        Raw-channel processing settings for each configured raw variable
-        (see `ProcessSettings.raw_channels`).
+    read_channels : tuple[ReadableVariable, ...]
+        The variables to read from the ``.rsk`` file, or empty to read
+        every catalogued raw variable present, plus every read-or-derive
+        variable declared raw (see `ProcessSettings.read_channels`).
+    raw_channels : Mapping[ReadableVariable, RawChannelSettings]
+        Raw-channel processing settings for each configured raw or
+        read-or-derive variable (see `ProcessSettings.raw_channels`).
     despike : Mapping[ChannelVariable, DespikeSettings]
         Fully resolved despike settings for every variable configured to
         be despiked (see `ChannelSettings.despike`). A variable with no
@@ -1853,22 +1898,30 @@ class VariableSettings:
         `ChannelSettings.output_dtype`).
     default_output_dtype : str
         The project-wide output dtype (see `ProcessSettings.output_dtype`).
-    derived_outputs : tuple[DerivedVariable, ...]
-        The derived variables to compute and write out, in
+    derived_outputs : tuple[DerivedVariable | MaybeRawVariable, ...]
+        The variables to compute and write out, in
         `DerivedVariablesSettings` field order (see
-        `DERIVED_OUTPUT_FLAGS`).
+        `DERIVED_OUTPUT_FLAGS`). Includes every read-or-derive variable
+        selected to be derived.
     atmospheric_pressure : float
         The atmospheric pressure, in dbar, subtracted to give sea pressure
         (see `ProcessSettings.atmospheric_pressure`).
+    sources : Sources
+        Which component applies to every catalogued read-or-derive
+        variable: its raw component if it has a
+        `ProcessSettings.raw_channels` entry, its derived component if
+        its `DerivedVariablesSettings` field is enabled, else ``None``
+        (skipped).
     """
 
-    read_channels: tuple[RawVariable, ...]
-    raw_channels: Mapping[RawVariable, RawChannelSettings]
+    read_channels: tuple[ReadableVariable, ...]
+    raw_channels: Mapping[ReadableVariable, RawChannelSettings]
     despike: Mapping[ChannelVariable, DespikeSettings]
     output_dtypes: Mapping[ChannelVariable, str]
     default_output_dtype: str
-    derived_outputs: tuple[DerivedVariable, ...]
+    derived_outputs: tuple[DerivedVariable | MaybeRawVariable, ...]
     atmospheric_pressure: float
+    sources: Sources
 
     def __repr__(self) -> str:
         """Unambiguous representation, naming variables instead of dumping them.
@@ -1888,8 +1941,41 @@ class VariableSettings:
             f"output_dtypes={output_dtypes!r}, "
             f"default_output_dtype={self.default_output_dtype!r}, "
             f"derived_outputs={_names(self.derived_outputs)!r}, "
-            f"atmospheric_pressure={self.atmospheric_pressure!r})"
+            f"atmospheric_pressure={self.atmospheric_pressure!r}, "
+            f"sources={self._source_kinds()!r})"
         )
+
+    def _source_kinds(self) -> dict[str, str]:
+        """Describe `sources` by name and kind, for `__repr__`.
+
+        Returns
+        -------
+        dict[str, str]
+            Each read-or-derive variable's name mapped to ``"raw"``,
+            ``"derived"`` or ``"skipped"``.
+        """
+        return {
+            variable.name: _source_kind(variable, source)
+            for variable, source in self.sources.items()
+        }
+
+    def is_read(self, variable: ReadableVariable) -> bool:
+        """Whether `variable` is to be read from the ``.rsk`` file.
+
+        Parameters
+        ----------
+        variable : ReadableVariable
+            A raw or read-or-derive variable.
+
+        Returns
+        -------
+        bool
+            ``True`` for a raw variable, or for a read-or-derive variable
+            whose source is its raw component.
+        """
+        if isinstance(variable, MaybeRawVariable):
+            return self.sources.get(variable) is variable.raw
+        return True
 
     def __str__(self) -> str:
         """Concise, human-readable summary.
@@ -1905,13 +1991,15 @@ class VariableSettings:
             f"output(s), {len(self.despike)} despiked variable(s)"
         )
 
-    def raw_channel_settings(self, variable: RawVariable) -> RawChannelSettings:
+    def raw_channel_settings(
+        self, variable: ReadableVariable
+    ) -> RawChannelSettings:
         """Return `variable`'s raw-channel settings.
 
         Parameters
         ----------
-        variable : RawVariable
-            The raw variable to look up.
+        variable : ReadableVariable
+            The raw or read-or-derive variable to look up.
 
         Returns
         -------
@@ -1955,9 +2043,15 @@ def resolve_variable_settings(
     channel with `despike` left at ``False`` is not despiked at all,
     regardless of what its `despiking` holds.
 
-    A `raw_channels` key that is not a catalogued raw variable, or a
-    `channels` key that is not a catalogued raw or derived variable, is
-    ignored with a warning naming it.
+    A `raw_channels` key that is not a catalogued raw or read-or-derive
+    variable, or a `channels` key that is not a catalogued variable that
+    can be a channel, is ignored with a warning naming it.
+
+    Each read-or-derive variable's source is resolved here too (see
+    `VariableSettings.sources`), and the requested outputs are checked to
+    be computable from what is read: every read-or-derive variable they
+    depend on must be read or derived (see
+    `ctd_processing.variables.model.resolve`).
 
     Parameters
     ----------
@@ -1974,27 +2068,48 @@ def resolve_variable_settings(
     ------
     ValueError
         If `process_settings.read_channels` names anything that is not a
-        catalogued raw variable -- unlike the other tables, it is an
-        explicit request for data, so a bad name is an error.
+        catalogued raw variable or a read-or-derive variable declared raw
+        -- unlike the other tables, it is an explicit request for data,
+        so a bad name is an error; if a read-or-derive variable is
+        declared both raw (a `raw_channels` entry) and derived (its
+        `DerivedVariablesSettings` field); or if an enabled output needs a
+        read-or-derive variable that is neither read nor derived.
     pydantic.ValidationError
         If a channel's merged despike override does not form valid
         `DespikeSettings`.
     """
-    read_channels = []
+    raw_channels: dict[ReadableVariable, RawChannelSettings] = {}
+    for name, raw_settings in process_settings.raw_channels.items():
+        raw = _raw_variable("process.raw_channels", name)
+        if raw is not None:
+            raw_channels[raw] = raw_settings
+
+    flags = process_settings.derived_variables
+    derived_outputs = tuple(
+        DERIVED_OUTPUT_FLAGS[field]
+        for field in type(flags).model_fields
+        if getattr(flags, field)
+    )
+    sources = _resolve_sources(raw_channels, derived_outputs)
+    _check_satisfiable(derived_outputs, sources)
+
+    read_channels: list[ReadableVariable] = []
     for name in process_settings.read_channels:
         variable = VARIABLES.get(name)
-        if not isinstance(variable, RawVariable):
+        if isinstance(variable, MaybeRawVariable) and (
+            sources[variable] is not variable.raw
+        ):
+            raise ValueError(
+                f"process.read_channels: {name!r} is a read-or-derive "
+                "variable that is not declared raw; add a "
+                f"[process.raw_channels.{name}] table to read it."
+            )
+        if not isinstance(variable, RawVariable | MaybeRawVariable):
             raise ValueError(
                 f"process.read_channels: {name!r} is not a catalogued raw "
                 "variable."
             )
         read_channels.append(variable)
-
-    raw_channels: dict[RawVariable, RawChannelSettings] = {}
-    for name, raw_settings in process_settings.raw_channels.items():
-        raw = _raw_variable("process.raw_channels", name)
-        if raw is not None:
-            raw_channels[raw] = raw_settings
 
     base = process_settings.despiking.model_dump(mode="json")
     despike: dict[ChannelVariable, DespikeSettings] = {}
@@ -2013,13 +2128,6 @@ def resolve_variable_settings(
                 _deep_merge(base, override)
             )
 
-    flags = process_settings.derived_variables
-    derived_outputs = tuple(
-        DERIVED_OUTPUT_FLAGS[field]
-        for field in type(flags).model_fields
-        if getattr(flags, field)
-    )
-
     return VariableSettings(
         read_channels=tuple(read_channels),
         raw_channels=types.MappingProxyType(raw_channels),
@@ -2028,6 +2136,180 @@ def resolve_variable_settings(
         default_output_dtype=process_settings.output_dtype,
         derived_outputs=derived_outputs,
         atmospheric_pressure=process_settings.atmospheric_pressure,
+        sources=sources,
+    )
+
+
+def _source_kind(
+    variable: MaybeRawVariable,
+    source: RawVariable | DerivedVariable | None,
+) -> str:
+    """Describe which component `source` is.
+
+    Parameters
+    ----------
+    variable : MaybeRawVariable
+        The read-or-derive variable.
+    source : RawVariable or DerivedVariable or None
+        Its resolved source.
+
+    Returns
+    -------
+    str
+        ``"raw"``, ``"derived"`` or ``"skipped"``.
+    """
+    if source is None:
+        return "skipped"
+    return "raw" if source is variable.raw else "derived"
+
+
+def _resolve_sources(
+    raw_channels: Mapping[ReadableVariable, RawChannelSettings],
+    derived_outputs: Iterable[Variable],
+) -> Sources:
+    """Decide which component applies to each read-or-derive variable.
+
+    Parameters
+    ----------
+    raw_channels : Mapping[ReadableVariable, RawChannelSettings]
+        Resolved raw-channel settings; an entry declares a read-or-derive
+        variable raw.
+    derived_outputs : Iterable[Variable]
+        Resolved outputs; a read-or-derive variable among them is derived.
+
+    Returns
+    -------
+    Sources
+        Every catalogued read-or-derive variable mapped to its raw
+        component, its derived component, or ``None`` (skipped).
+
+    Raises
+    ------
+    ValueError
+        If a read-or-derive variable is declared both raw and derived.
+    """
+    derived = set(derived_outputs)
+    sources: dict[MaybeRawVariable, RawVariable | DerivedVariable | None] = {}
+    for variable in catalog.MAYBE_RAW_VARIABLES:
+        is_raw = variable in raw_channels
+        is_derived = variable in derived
+        if is_raw and is_derived:
+            raise ValueError(
+                f"{variable.name} is declared both raw "
+                f"([process.raw_channels.{variable.name}]) and derived "
+                f"([process.derived_variables].{_FLAG_FOR[variable]} = "
+                "true); choose one."
+            )
+        if is_raw:
+            sources[variable] = variable.raw
+        elif is_derived:
+            sources[variable] = variable.derived
+        else:
+            sources[variable] = None
+    return types.MappingProxyType(sources)
+
+
+def _check_satisfiable(
+    derived_outputs: Iterable[Variable], sources: Sources
+) -> None:
+    """Check every output's read-or-derive inputs are read or derived.
+
+    Parameters
+    ----------
+    derived_outputs : Iterable[Variable]
+        The enabled outputs.
+    sources : Sources
+        Resolved sources (see `_resolve_sources`).
+
+    Raises
+    ------
+    ValueError
+        If an output needs a read-or-derive variable that is skipped, or
+        needs one to be measured that is instead derived. The message
+        names the output, the variable, and how to declare it.
+    """
+    for output in derived_outputs:
+        try:
+            resolve([output], sources=sources)
+        except UnsatisfiedDependency as exc:
+            needed = exc.variable
+            raise ValueError(
+                f"Cannot compute {output.name}: it needs {needed.name}, "
+                f"{_unsatisfied_hint(output, needed, sources)}"
+            ) from exc
+
+
+def _satisfiable(output: Variable, sources: Sources) -> bool:
+    """Whether `output` can be computed under `sources`.
+
+    Parameters
+    ----------
+    output : Variable
+        The output to check.
+    sources : Sources
+        Candidate sources.
+
+    Returns
+    -------
+    bool
+        ``True`` if `resolve` succeeds for `output` alone.
+    """
+    try:
+        resolve([output], sources=sources)
+    except UnsatisfiedDependency:
+        return False
+    return True
+
+
+def _unsatisfied_hint(
+    output: Variable, needed: MaybeRawVariable, sources: Sources
+) -> str:
+    """Explain why `needed` is unavailable, and how to make it available.
+
+    Only remedies that would actually make `output` computable are
+    suggested: deriving `needed` is suggested only if that would work,
+    possibly together with declaring the variable its derivation needs
+    raw (e.g. derive concentration *and* read saturation).
+
+    Parameters
+    ----------
+    output : Variable
+        The output that cannot be computed.
+    needed : MaybeRawVariable
+        The read-or-derive variable it needs but cannot get.
+    sources : Sources
+        Resolved sources.
+
+    Returns
+    -------
+    str
+        The rest of the error message, starting with "which ...".
+    """
+    raw_table = f"[process.raw_channels.{needed.name}]"
+    flag = f"[process.derived_variables].{_FLAG_FOR[needed]}"
+    if sources.get(needed) is not None:
+        return (
+            "which is derived, but must be measured to derive from it. "
+            f"Declare it raw with a {raw_table} table instead of setting "
+            f"{flag} = true."
+        )
+    remedies = [f"declare it raw with a {raw_table} table"]
+    derived_sources = {**sources, needed: needed.derived}
+    try:
+        resolve([output], sources=derived_sources)
+        remedies.append(f"derive it with {flag} = true")
+    except UnsatisfiedDependency as exc:
+        # Deriving `needed` needs another read-or-derive variable measured.
+        further = exc.variable
+        if derived_sources.get(further) is None and _satisfiable(
+            output, {**derived_sources, further: further.raw}
+        ):
+            remedies.append(
+                f"derive it with {flag} = true and declare {further.name} "
+                f"raw with a [process.raw_channels.{further.name}] table"
+            )
+    return (
+        f"which is neither read nor derived. To fix, {' or '.join(remedies)}."
     )
 
 
@@ -2170,19 +2452,21 @@ def resolve_bin_variable_settings(settings: BinSettings) -> BinVariableSettings:
     -------
     BinVariableSettings
         The same settings, keyed by variable. A `settings.channels` key
-        that is not a catalogued raw or derived variable is ignored with a
+        that is not a catalogued channel variable is ignored with a
         warning naming it.
 
     Raises
     ------
     ValueError
-        If `settings.channel` is not a catalogued raw or derived variable.
+        If `settings.channel` is not a catalogued channel variable.
     pydantic.ValidationError
         If a channel's merged override does not form valid settings for
         its resolved method.
     """
     channel = VARIABLES.get(settings.channel)
-    if not isinstance(channel, RawVariable | DerivedVariable):
+    if not isinstance(
+        channel, RawVariable | DerivedVariable | MaybeRawVariable
+    ):
         raise ValueError(
             f"bin.channel: {settings.channel!r} is not a catalogued raw or "
             "derived variable."
@@ -2206,10 +2490,12 @@ def _validate_declared_overrides(settings: Settings) -> None:
     onto `settings.process` and validated on its own -- independently of
     every other entry -- so a typo'd or invalid override fails fast at
     config-load time rather than only when that specific instrument or
-    deployment is later processed. Each override is additionally resolved
-    via `resolve_variable_settings`, so a bad
-    per-channel despike override (e.g. an even `reference_window_length`)
-    also fails here rather than at first use. This does not validate
+    deployment is later processed. The project-wide settings and each
+    override are additionally resolved via `resolve_variable_settings`, so
+    a bad per-channel despike override (e.g. an even
+    `reference_window_length`), a read-or-derive variable declared both
+    raw and derived, or an output whose inputs are neither read nor
+    derived also fails here rather than at first use. This does not validate
     every instrument x deployment combination (which one recorded which
     deployment is only known once a ``.rsk`` file is actually read), so a
     genuine conflict between an instrument and a deployment override can
@@ -2222,19 +2508,24 @@ def _validate_declared_overrides(settings: Settings) -> None:
 
     Raises
     ------
-    pydantic.ValidationError
-        If any declared override does not form valid `ProcessSettings`
-        (or, for `channels.*.despiking`, `DespikeSettings`), annotated
-        with a note identifying the offending
-        ``[instruments.*]``/``[deployments.*]`` table.
+    ValueError
+        If the project-wide settings or any declared override do not
+        resolve (see `resolve_variable_settings`). A
+        `pydantic.ValidationError` (a `ValueError`) if one does not form
+        valid `ProcessSettings` (or, for `channels.*.despiking`,
+        `DespikeSettings`). An override's error is annotated with a note
+        identifying the offending ``[instruments.*]``/``[deployments.*]``
+        table.
     """
+    resolve_variable_settings(resolve_process_settings(settings))
+
     for serial_number in settings.instruments:
         try:
             resolved = resolve_process_settings(
                 settings, serial_number=serial_number
             )
             resolve_variable_settings(resolved)
-        except ValidationError as exc:
+        except ValueError as exc:
             exc.add_note(f"in [instruments.{serial_number}.process]")
             raise
 
@@ -2242,7 +2533,7 @@ def _validate_declared_overrides(settings: Settings) -> None:
         try:
             resolved = resolve_process_settings(settings, stem=stem)
             resolve_variable_settings(resolved)
-        except ValidationError as exc:
+        except ValueError as exc:
             exc.add_note(f"in [deployments.{stem}.process]")
             raise
 

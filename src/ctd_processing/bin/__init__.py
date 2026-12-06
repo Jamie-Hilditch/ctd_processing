@@ -134,7 +134,7 @@ def bin_deployment(
     ValueError
         If `profiles` is empty, spans more than one deployment (see
         `_validate_same_deployment`), if `settings.channel` is not a
-        catalogued raw or derived variable, or if it is missing from a
+        catalogued channel variable, or if it is missing from a
         profile (see
         `ctd_processing.bin.binning.bin_profile`).
     """

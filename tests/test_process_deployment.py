@@ -22,6 +22,7 @@ from ctd_processing.config import (
     InstrumentSettings,
     PathsSettings,
     ProcessSettings,
+    RawChannelSettings,
     Settings,
     resolve_variable_settings,
 )
@@ -33,7 +34,9 @@ from ctd_processing.process.profiles import Profile
 from ctd_processing.process.save import load_profile
 from ctd_processing.variables.catalog import (
     ABSOLUTE_PRESSURE,
-    OXYGEN_CONCENTRATION_FROM_SATURATION,
+    DISSOLVED_OXYGEN_CONCENTRATION,
+    DISSOLVED_OXYGEN_SATURATION,
+    OXYGEN_PER_UNIT_MASS,
     SEA_PRESSURE,
 )
 
@@ -255,22 +258,42 @@ def test_process_deployment_handles_oxygen_instrument(
 
 
 @pytest.mark.requires_example_data
-def test_process_deployment_computes_oxygen_concentration_from_saturation(
+def test_process_deployment_skips_oxygen_unless_declared(
     tmp_path: Path,
     example_rsk_path_oxygen: Path,
 ) -> None:
-    """derived_variables.oxygen_concentration derives concentration end-to-end.
+    """By default the read-or-derive oxygen saturation is not read."""
+    profiles_directory = tmp_path / "profiles"
+    settings = _settings(tmp_path)
+
+    process_deployment(example_rsk_path_oxygen, profiles_directory, settings)
+
+    written_files = sorted(profiles_directory.rglob("*.parquet"))
+    assert written_files
+    profile_dataset = load_profile(written_files[0])
+    assert DISSOLVED_OXYGEN_SATURATION not in profile_dataset.channels
+
+
+@pytest.mark.requires_example_data
+def test_process_deployment_derives_oxygen_concentration_from_saturation(
+    tmp_path: Path,
+    example_rsk_path_oxygen: Path,
+) -> None:
+    """Saturation declared raw; concentration and per-mass O2 derived.
 
     Reads a written profile back and confirms the real
-    dissolved_oxygen_saturation channel on this instrument was used to
-    derive an oxygen_concentration_from_saturation channel, written with
-    its catalog CF metadata.
+    dissolved_oxygen_saturation channel was read, and used to derive
+    dissolved_oxygen_concentration (umol/L) and oxygen_per_unit_mass
+    (umol/kg), each written with its catalog CF metadata.
     """
     profiles_directory = tmp_path / "profiles"
     settings = _settings(tmp_path)
     settings.process.profile_format = "netcdf"
+    settings.process.raw_channels = {
+        "dissolved_oxygen_saturation": RawChannelSettings()
+    }
     settings.process.derived_variables = DerivedVariablesSettings(
-        oxygen_concentration=True
+        dissolved_oxygen_concentration=True, oxygen_per_unit_mass=True
     )
 
     process_deployment(example_rsk_path_oxygen, profiles_directory, settings)
@@ -278,14 +301,24 @@ def test_process_deployment_computes_oxygen_concentration_from_saturation(
     written_files = sorted(profiles_directory.rglob("*.nc"))
     assert written_files
     profile_dataset = load_profile(written_files[0])
-    oxygen = profile_dataset.channels[OXYGEN_CONCENTRATION_FROM_SATURATION]
-    assert np.isfinite(oxygen.data).any()
+    channels = profile_dataset.channels
+    for variable in (
+        DISSOLVED_OXYGEN_SATURATION,
+        DISSOLVED_OXYGEN_CONCENTRATION,
+        OXYGEN_PER_UNIT_MASS,
+    ):
+        assert np.isfinite(channels[variable].data).any(), variable.name
 
     with xr.open_dataset(written_files[0], engine="h5netcdf") as ds:
-        attrs = ds["oxygen_concentration_from_saturation"].attrs
-    assert (
-        attrs["standard_name"]
-        == "mole_concentration_of_dissolved_molecular_oxygen_in_sea_water"
+        concentration = ds["dissolved_oxygen_concentration"].attrs
+        per_mass = ds["oxygen_per_unit_mass"].attrs
+    assert concentration["units"] == "umol L-1"
+    assert concentration["standard_name"] == (
+        "mole_concentration_of_dissolved_molecular_oxygen_in_sea_water"
+    )
+    assert per_mass["units"] == "umol kg-1"
+    assert per_mass["standard_name"] == (
+        "moles_of_oxygen_per_unit_mass_in_sea_water"
     )
 
 
@@ -383,7 +416,7 @@ def _profile_compute_variables_spy(
     every other call appends its datasets to `calls`.
     """
 
-    def fake_compute_variables(datasets, outputs, despike=None):
+    def fake_compute_variables(datasets, outputs, despike=None, sources=None):
         if list(outputs) != [SEA_PRESSURE]:
             calls.append(datasets)
         return datasets
@@ -418,7 +451,13 @@ def _stub_pipeline(monkeypatch: pytest.MonkeyPatch, serial_number: str) -> dict:
     )
 
     def fake_build_dataset(
-        rsk, file, project, read_channels=None, start_time=None, end_time=None
+        rsk,
+        file,
+        project,
+        read_channels=None,
+        start_time=None,
+        end_time=None,
+        sources=None,
     ):
         return SimpleNamespace(
             metadata={"instrument_serial_number": serial_number}
@@ -444,7 +483,7 @@ def _stub_pipeline(monkeypatch: pytest.MonkeyPatch, serial_number: str) -> dict:
         process_module, "process_raw_channels", fake_process_raw_channels
     )
 
-    def fake_compute_variables(datasets, outputs, despike=None):
+    def fake_compute_variables(datasets, outputs, despike=None, sources=None):
         if list(outputs) == [SEA_PRESSURE]:
             captured["atmospheric_pressure"] = datasets[0].metadata[
                 "atmospheric_pressure"
@@ -678,7 +717,13 @@ def test_process_deployment_calls_derived_variables_then_save_per_profile(
     dataset = _real_deployment_dataset(10)
 
     def fake_build_dataset(
-        rsk, file, project, read_channels=None, start_time=None, end_time=None
+        rsk,
+        file,
+        project,
+        read_channels=None,
+        start_time=None,
+        end_time=None,
+        sources=None,
     ):
         return dataset
 
@@ -728,7 +773,13 @@ def test_process_deployment_direction_both_splits_into_two_profiles(
     dataset = _real_deployment_dataset(12)
 
     def fake_build_dataset(
-        rsk, file, project, read_channels=None, start_time=None, end_time=None
+        rsk,
+        file,
+        project,
+        read_channels=None,
+        start_time=None,
+        end_time=None,
+        sources=None,
     ):
         return dataset
 
@@ -772,7 +823,13 @@ def test_process_deployment_passes_resolved_spans_to_ct_lag(
     dataset = _real_deployment_dataset(12)
 
     def fake_build_dataset(
-        rsk, file, project, read_channels=None, start_time=None, end_time=None
+        rsk,
+        file,
+        project,
+        read_channels=None,
+        start_time=None,
+        end_time=None,
+        sources=None,
     ):
         return dataset
 
@@ -809,7 +866,13 @@ def test_process_deployment_opens_external_geolocation_dataset_once(
     dataset = _real_deployment_dataset(10)
 
     def fake_build_dataset(
-        rsk, file, project, read_channels=None, start_time=None, end_time=None
+        rsk,
+        file,
+        project,
+        read_channels=None,
+        start_time=None,
+        end_time=None,
+        sources=None,
     ):
         return dataset
 
@@ -855,7 +918,13 @@ def test_process_deployment_attaches_geolocation_before_derived_variables(
     dataset = _real_deployment_dataset(10)
 
     def fake_build_dataset(
-        rsk, file, project, read_channels=None, start_time=None, end_time=None
+        rsk,
+        file,
+        project,
+        read_channels=None,
+        start_time=None,
+        end_time=None,
+        sources=None,
     ):
         return dataset
 
@@ -874,7 +943,7 @@ def test_process_deployment_attaches_geolocation_before_derived_variables(
         calls.append("attach_geolocation_to_profiles")
         return profiles
 
-    def fake_compute_variables(datasets, outputs, despike=None):
+    def fake_compute_variables(datasets, outputs, despike=None, sources=None):
         names = ",".join(output.name for output in outputs)
         calls.append(f"compute_variables[{names}]")
         return datasets

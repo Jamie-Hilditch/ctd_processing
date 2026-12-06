@@ -133,7 +133,7 @@ def read_parquet(path: Path) -> Dataset:
     every other column becomes a `Channel` keyed by the catalog variable
     of that name (see
     `ctd_processing.process.file_variables.channel_variable_for_name`; a
-    name that is not a catalogued raw or derived variable is skipped with a
+    name that is not a catalogued channel variable is skipped with a
     warning), and each column's/the schema's JSON-encoded metadata becomes
     that `Channel`'s/the `Dataset`'s `metadata` and `history`, minus the
     CF attributes that come from the variable itself. Channels are

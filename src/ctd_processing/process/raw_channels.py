@@ -20,7 +20,7 @@ from ctd_processing.process._shift import shift_inplace
 from ctd_processing.process.channel import Channel
 from ctd_processing.process.dataset import Dataset
 from ctd_processing.process.despike import despike_channel
-from ctd_processing.variables.model import RawVariable
+from ctd_processing.variables.model import MaybeRawVariable, RawVariable
 
 logger = logging.getLogger(__name__)
 
@@ -249,9 +249,12 @@ def process_raw_channels(
     `ctd_processing.config.VariableSettings.raw_channel_settings` and
     `ctd_processing.config.VariableSettings.despike`); a channel with no
     entry uses `RawChannelSettings()` defaults and is not despiked. Only
-    raw channels are processed: `time` is never in `dataset.channels` (see
-    `Dataset.time`), and derived channels are processed when they are
-    computed (see `ctd_processing.process.derived_variables`).
+    raw channels are processed -- including a read-or-derive variable's
+    channel when it was read rather than derived (see
+    `ctd_processing.config.VariableSettings.is_read`): `time` is never in
+    `dataset.channels` (see `Dataset.time`), and derived channels are
+    processed when they are computed (see
+    `ctd_processing.process.derived_variables`).
 
     This function only depends on `Dataset`/`VariableSettings`, not on how
     `dataset` was built -- it can run at any point after the dataset
@@ -272,7 +275,9 @@ def process_raw_channels(
         `dataset` itself (not a copy).
     """
     for variable, channel in dataset.channels.items():
-        if not isinstance(variable, RawVariable):
+        if not isinstance(
+            variable, RawVariable | MaybeRawVariable
+        ) or not variable_settings.is_read(variable):
             continue
         process_raw_channel(
             channel,

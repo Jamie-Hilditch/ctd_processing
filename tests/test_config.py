@@ -42,8 +42,11 @@ from ctd_processing.variables.catalog import (
     ABSOLUTE_SALINITY,
     CONSERVATIVE_TEMPERATURE,
     DENSITY_ANOMALY,
+    DISSOLVED_OXYGEN_CONCENTRATION,
+    DISSOLVED_OXYGEN_SATURATION,
     ELECTRICAL_CONDUCTIVITY,
     LATITUDE,
+    OXYGEN_PER_UNIT_MASS,
     PRACTICAL_SALINITY,
     SEA_PRESSURE,
     SPICINESS,
@@ -602,7 +605,7 @@ def test_process_read_channels_defaults_to_empty(tmp_path) -> None:
 
 
 def test_process_read_channels_can_be_set(tmp_path) -> None:
-    """process.read_channels parses as a list of RBR channel longNames."""
+    """process.read_channels parses as a list of catalog names."""
     config_path = tmp_path / "config.toml"
     rsk_dir = tmp_path / "rsk"
     profiles_dir = tmp_path / "profiles"
@@ -616,13 +619,16 @@ def test_process_read_channels_can_be_set(tmp_path) -> None:
         "reference_latitude = 0.0\n"
         "reference_longitude = 0.0\n"
         "[process]\n"
-        'read_channels = ["temperature", "conductivity"]\n',
+        'read_channels = ["temperature", "electrical_conductivity"]\n',
         encoding="utf-8",
     )
 
     settings = load_settings(config_path)
 
-    assert settings.process.read_channels == ["temperature", "conductivity"]
+    assert settings.process.read_channels == [
+        "temperature",
+        "electrical_conductivity",
+    ]
 
 
 def test_process_raw_channels_defaults_to_empty(tmp_path) -> None:
@@ -1133,7 +1139,9 @@ def test_derived_variables_settings_extras_default_false() -> None:
     assert settings.freezing_point is False
     assert settings.thermal_expansion is False
     assert settings.haline_contraction is False
-    assert settings.oxygen_concentration is False
+    assert settings.dissolved_oxygen_concentration is False
+    assert settings.dissolved_oxygen_saturation is False
+    assert settings.oxygen_per_unit_mass is False
 
 
 def test_process_derived_variables_fields_can_be_set(tmp_path) -> None:
@@ -1153,7 +1161,9 @@ def test_process_derived_variables_fields_can_be_set(tmp_path) -> None:
         "[process.derived_variables]\n"
         "z = false\n"
         "sound_speed = true\n"
-        "oxygen_concentration = true\n",
+        "oxygen_per_unit_mass = true\n"
+        "dissolved_oxygen_concentration = true\n"
+        "[process.raw_channels.dissolved_oxygen_saturation]\n",
         encoding="utf-8",
     )
 
@@ -1161,7 +1171,7 @@ def test_process_derived_variables_fields_can_be_set(tmp_path) -> None:
 
     assert settings.process.derived_variables.z is False
     assert settings.process.derived_variables.sound_speed is True
-    assert settings.process.derived_variables.oxygen_concentration is True
+    assert settings.process.derived_variables.oxygen_per_unit_mass is True
     assert settings.process.derived_variables.practical_salinity is True
 
 
@@ -1503,7 +1513,7 @@ def test_resolve_variable_settings_warns_on_unknown_raw_channel(
     ]
     assert any(
         "Ignoring [process.raw_channels.not_a_variable]" in m
-        and "not a catalogued raw variable" in m
+        and "not a catalogued raw or read-or-derive variable" in m
         for m in messages
     )
     assert any(
@@ -1535,7 +1545,7 @@ def test_resolve_variable_settings_warns_on_unknown_channel(caplog) -> None:
     ]
     assert any(
         "Ignoring [process.channels.not_a_variable]" in m
-        and "not a catalogued raw or derived variable" in m
+        and "not a catalogued channel variable" in m
         for m in messages
     )
     assert any("Ignoring [process.channels.latitude]" in m for m in messages)
@@ -1712,7 +1722,7 @@ def test_resolve_bin_variable_settings_merges_per_method() -> None:
 def test_resolve_bin_variable_settings_rejects_unknown_bin_channel(
     channel: str,
 ) -> None:
-    """bin.channel must name a catalogued raw or derived variable."""
+    """bin.channel must name a catalogued channel variable."""
     with pytest.raises(ValueError, match="bin.channel"):
         resolve_bin_variable_settings(BinSettings(channel=channel))
 
@@ -2209,3 +2219,179 @@ def test_resolve_process_settings_combines_disjoint_overrides() -> None:
     assert resolved.raw_channels["sea_water_temperature"] == RawChannelSettings(
         shift=2
     )
+
+
+# ---------------------------------------------------------------------------
+# Read-or-derive variables.
+# ---------------------------------------------------------------------------
+
+
+def _oxygen_settings(
+    raw: tuple[str, ...] = (), **flags: bool
+) -> ProcessSettings:
+    """ProcessSettings declaring `raw` read-or-derive variables raw."""
+    return ProcessSettings(
+        geolocation=_GEOLOCATION,
+        raw_channels={name: RawChannelSettings() for name in raw},
+        derived_variables=DerivedVariablesSettings(**flags),
+    )
+
+
+def test_read_or_derive_variables_are_skipped_by_default() -> None:
+    """With neither a raw_channels entry nor a flag, a variable is skipped."""
+    resolved = resolve_variable_settings(_oxygen_settings())
+
+    assert resolved.sources == {
+        DISSOLVED_OXYGEN_CONCENTRATION: None,
+        DISSOLVED_OXYGEN_SATURATION: None,
+    }
+    assert not resolved.is_read(DISSOLVED_OXYGEN_SATURATION)
+
+
+def test_raw_channels_entry_declares_read_or_derive_variable_raw() -> None:
+    """An (empty) raw_channels table selects the raw component."""
+    resolved = resolve_variable_settings(
+        _oxygen_settings(raw=("dissolved_oxygen_saturation",))
+    )
+
+    assert (
+        resolved.sources[DISSOLVED_OXYGEN_SATURATION]
+        is DISSOLVED_OXYGEN_SATURATION.raw
+    )
+    assert resolved.is_read(DISSOLVED_OXYGEN_SATURATION)
+    assert DISSOLVED_OXYGEN_SATURATION not in resolved.derived_outputs
+
+
+def test_flag_derives_read_or_derive_variable() -> None:
+    """Its flag selects the derived component and makes it an output."""
+    resolved = resolve_variable_settings(
+        _oxygen_settings(
+            raw=("dissolved_oxygen_saturation",),
+            dissolved_oxygen_concentration=True,
+            oxygen_per_unit_mass=True,
+        )
+    )
+
+    assert (
+        resolved.sources[DISSOLVED_OXYGEN_CONCENTRATION]
+        is DISSOLVED_OXYGEN_CONCENTRATION.derived
+    )
+    assert resolved.derived_outputs[-2:] == (
+        DISSOLVED_OXYGEN_CONCENTRATION,
+        OXYGEN_PER_UNIT_MASS,
+    )
+    assert "dissolved_oxygen_concentration': 'derived'" in repr(resolved)
+
+
+def test_declaring_read_or_derive_variable_raw_and_derived_raises() -> None:
+    """The one conflict: a raw_channels entry and the flag together."""
+    with pytest.raises(ValueError, match="both raw .* and derived"):
+        resolve_variable_settings(
+            _oxygen_settings(
+                raw=("dissolved_oxygen_saturation",),
+                dissolved_oxygen_saturation=True,
+            )
+        )
+
+
+@pytest.mark.parametrize(
+    ("raw", "flags", "match"),
+    [
+        (
+            (),
+            {"dissolved_oxygen_concentration": True},
+            "Cannot compute dissolved_oxygen_concentration: it needs "
+            "dissolved_oxygen_saturation, which is neither read nor derived",
+        ),
+        (
+            (),
+            {
+                "dissolved_oxygen_concentration": True,
+                "dissolved_oxygen_saturation": True,
+            },
+            "is derived, but must be measured",
+        ),
+        (
+            (),
+            {"oxygen_per_unit_mass": True},
+            "Cannot compute oxygen_per_unit_mass: it needs "
+            "dissolved_oxygen_concentration",
+        ),
+    ],
+    ids=["source-skipped", "both-derived", "downstream-skipped"],
+)
+def test_unsatisfiable_outputs_raise(
+    raw: tuple[str, ...], flags: dict[str, bool], match: str
+) -> None:
+    """An output whose read-or-derive inputs are unavailable is an error."""
+    with pytest.raises(ValueError, match=match):
+        resolve_variable_settings(_oxygen_settings(raw=raw, **flags))
+
+
+def test_downstream_output_works_from_raw_source() -> None:
+    """oxygen_per_unit_mass is satisfied by a raw concentration."""
+    resolved = resolve_variable_settings(
+        _oxygen_settings(
+            raw=("dissolved_oxygen_concentration",), oxygen_per_unit_mass=True
+        )
+    )
+
+    assert resolved.derived_outputs[-1] is OXYGEN_PER_UNIT_MASS
+
+
+def test_read_channels_rejects_read_or_derive_variable_not_declared_raw() -> (
+    None
+):
+    """Listing a read-or-derive variable in read_channels needs it raw."""
+    settings = _oxygen_settings()
+    settings.read_channels = ["dissolved_oxygen_saturation"]
+
+    with pytest.raises(ValueError, match="not declared raw"):
+        resolve_variable_settings(settings)
+
+    settings = _oxygen_settings(raw=("dissolved_oxygen_saturation",))
+    settings.read_channels = ["dissolved_oxygen_saturation"]
+    resolved = resolve_variable_settings(settings)
+    assert resolved.read_channels == (DISSOLVED_OXYGEN_SATURATION,)
+
+
+def test_read_or_derive_conflict_in_deployment_override_fails_at_load(
+    tmp_path,
+) -> None:
+    """A conflicting deployment override fails at load, naming the table."""
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(
+        "[paths]\n"
+        f'rsk_directory = "{(tmp_path / "rsk").as_posix()}"\n'
+        f'profiles_directory = "{(tmp_path / "p").as_posix()}"\n'
+        f'binned_directory = "{(tmp_path / "b").as_posix()}"\n'
+        "[process.geolocation]\n"
+        "reference_latitude = 0.0\n"
+        "reference_longitude = 0.0\n"
+        "[process.raw_channels.dissolved_oxygen_saturation]\n"
+        "[deployments.dep1.process.derived_variables]\n"
+        "dissolved_oxygen_saturation = true\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="both raw") as excinfo:
+        load_settings(config_path)
+    assert "in [deployments.dep1.process]" in excinfo.value.__notes__
+
+
+def test_unsatisfiable_hint_suggests_only_working_remedies() -> None:
+    """Deriving is suggested only together with what it would need."""
+    with pytest.raises(ValueError) as excinfo:
+        resolve_variable_settings(_oxygen_settings(oxygen_per_unit_mass=True))
+    message = str(excinfo.value)
+    assert "[process.raw_channels.dissolved_oxygen_concentration]" in message
+    assert (
+        "dissolved_oxygen_concentration = true and declare "
+        "dissolved_oxygen_saturation raw" in message
+    )
+
+    with pytest.raises(ValueError) as excinfo:
+        resolve_variable_settings(
+            _oxygen_settings(dissolved_oxygen_concentration=True)
+        )
+    assert "derive it" not in str(excinfo.value)

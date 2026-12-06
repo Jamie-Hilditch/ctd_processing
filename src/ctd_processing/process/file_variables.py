@@ -16,6 +16,7 @@ from ctd_processing.variables.catalog import VARIABLES
 from ctd_processing.variables.model import (
     ChannelVariable,
     DerivedVariable,
+    MaybeRawVariable,
     RawVariable,
 )
 
@@ -25,7 +26,7 @@ __all__ = ["channel_metadata_from_attrs", "channel_variable_for_name"]
 
 
 def channel_variable_for_name(name: str, path: Path) -> ChannelVariable | None:
-    """Return the raw or derived variable a file variable name refers to.
+    """Return the channel variable a file variable name refers to.
 
     Parameters
     ----------
@@ -37,16 +38,16 @@ def channel_variable_for_name(name: str, path: Path) -> ChannelVariable | None:
     Returns
     -------
     ChannelVariable or None
-        The catalogued raw or derived variable named `name`, or ``None``
-        (after logging a warning) if there is none -- e.g. a channel
-        written by an older version of this package that is no longer
-        catalogued.
+        The catalogued raw, derived or read-or-derive variable named
+        `name`, or ``None`` (after logging a warning) if there is none --
+        e.g. a channel written by an older version of this package that is
+        no longer catalogued.
     """
     variable = VARIABLES.get(name)
-    if isinstance(variable, RawVariable | DerivedVariable):
+    if isinstance(variable, RawVariable | DerivedVariable | MaybeRawVariable):
         return variable
     logger.warning(
-        "Skipping %r in %s: not a catalogued raw or derived variable.",
+        "Skipping %r in %s: not a catalogued channel variable.",
         name,
         path,
     )

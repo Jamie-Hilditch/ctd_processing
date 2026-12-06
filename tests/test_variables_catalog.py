@@ -8,8 +8,10 @@ import pytest
 from ctd_processing.variables import catalog
 from ctd_processing.variables.model import (
     DerivedVariable,
+    MaybeRawVariable,
     MetadataVariable,
     RawVariable,
+    raw_source,
 )
 
 _EXAMPLE_DATA = Path(__file__).parent / "example_data"
@@ -33,19 +35,64 @@ def test_every_variable_has_units_and_long_name() -> None:
 
 
 def test_every_dependency_is_catalogued() -> None:
-    """The graph is closed: no derived variable depends on a stray object."""
-    catalogued = set(catalog.VARIABLES.values())
+    """The graph is closed: no derived variable depends on a stray object.
+
+    A read-or-derive variable's derived component may depend on another
+    one's raw component, so the components count as catalogued too.
+    """
+    public = set(catalog.VARIABLES.values())
+    components = {
+        component
+        for maybe in catalog.MAYBE_RAW_VARIABLES
+        for component in (maybe.raw, maybe.derived)
+    }
+    catalogued = public | components
     for variable in catalogued:
         for dependency in variable.dependencies:
             assert dependency in catalogued, (variable, dependency)
 
 
+def test_read_or_derive_components_are_not_indexed_by_name() -> None:
+    """Only the MaybeRawVariable is named; its components share its name."""
+    assert catalog.MAYBE_RAW_VARIABLES == (
+        catalog.DISSOLVED_OXYGEN_CONCENTRATION,
+        catalog.DISSOLVED_OXYGEN_SATURATION,
+    )
+    for maybe in catalog.MAYBE_RAW_VARIABLES:
+        assert catalog.VARIABLES[maybe.name] is maybe
+        assert maybe.raw.name == maybe.derived.name == maybe.name
+
+
+def test_read_or_derive_components_derive_from_raw_components() -> None:
+    """A derived component depends on the other's raw component only."""
+    concentration = catalog.DISSOLVED_OXYGEN_CONCENTRATION
+    saturation = catalog.DISSOLVED_OXYGEN_SATURATION
+    assert saturation.raw in concentration.derived.dependencies
+    assert concentration.raw in saturation.derived.dependencies
+    for maybe in catalog.MAYBE_RAW_VARIABLES:
+        assert not any(
+            isinstance(dependency, MaybeRawVariable)
+            for dependency in maybe.derived.dependencies
+        )
+
+
 def test_raw_variables_index_by_source_name() -> None:
-    """RAW_VARIABLES maps each pyrsktools longName to its raw variable."""
-    raw = [v for v in catalog.VARIABLES.values() if isinstance(v, RawVariable)]
-    assert len(catalog.RAW_VARIABLES) == len(raw)
+    """RAW_VARIABLES maps each pyrsktools longName to its readable variable.
+
+    A read-or-derive variable maps to the MaybeRawVariable itself.
+    """
+    readable = [
+        v
+        for v in catalog.VARIABLES.values()
+        if isinstance(v, RawVariable | MaybeRawVariable)
+    ]
+    assert len(catalog.RAW_VARIABLES) == len(readable)
     for source_name, variable in catalog.RAW_VARIABLES.items():
-        assert variable.source_name == source_name
+        assert raw_source(variable).source_name == source_name
+    assert (
+        catalog.RAW_VARIABLES["dissolved_o2_saturation"]
+        is catalog.DISSOLVED_OXYGEN_SATURATION
+    )
 
 
 def test_derived_variables_are_never_raw() -> None:
@@ -68,7 +115,7 @@ def test_example_channels_are_catalogued_with_matching_units(
             variable = catalog.RAW_VARIABLES.get(channel.longName)
             assert variable is not None, channel.longName
             assert {channel.units, channel.unitsPlainText} & set(
-                variable.source_units
+                raw_source(variable).source_units
             ), (channel.longName, channel.units, channel.unitsPlainText)
 
 
@@ -145,6 +192,10 @@ def test_raw_variable_names_and_cf_metadata(
         (catalog.SEA_PRESSURE, "sea_water_pressure_due_to_sea_water"),
         (catalog.PRACTICAL_SALINITY, "sea_water_practical_salinity"),
         (catalog.SPEED_OF_SOUND, "speed_of_sound_in_sea_water"),
+        (
+            catalog.OXYGEN_PER_UNIT_MASS,
+            "moles_of_oxygen_per_unit_mass_in_sea_water",
+        ),
     ],
     ids=lambda v: getattr(v, "name", v),
 )

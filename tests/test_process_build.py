@@ -19,6 +19,7 @@ from ctd_processing.variables.catalog import (
     RAW_VARIABLES,
     TEMPERATURE,
 )
+from ctd_processing.variables.model import DerivedVariable, RawVariable
 
 
 def _read_rsk(file: Path) -> pyrsktools.RSK:
@@ -73,12 +74,17 @@ def test_build_dataset_metadata_from_instrument_and_project(
 
 
 def _expected_source_names(rsk: pyrsktools.RSK) -> set[str]:
-    """RBR longNames that are both in `rsk.data` and catalogued raw."""
+    """RBR longNames in `rsk.data` that are catalogued raw variables.
+
+    Read-or-derive variables are excluded: they are read only when
+    declared raw (see `sources`).
+    """
     data_field_names = rsk.data.dtype.names or ()
     return {
         c.longName
         for c in rsk.channels
-        if c.longName in data_field_names and c.longName in RAW_VARIABLES
+        if c.longName in data_field_names
+        and isinstance(RAW_VARIABLES.get(c.longName), RawVariable)
     }
 
 
@@ -192,17 +198,52 @@ def test_build_dataset_covers_every_data_channel_for_oxygen_instrument(
 def test_build_dataset_maps_dissolved_oxygen_saturation_channel(
     example_rsk_path_oxygen: Path,
 ) -> None:
-    """The real dissolved_o2_saturation channel is read under its variable.
+    """A read-or-derive channel declared raw is read under its variable.
 
     The raw pyrsktools identifier survives only as `source_channel_name`.
     """
     rsk = _read_rsk(example_rsk_path_oxygen)
 
-    dataset = build_dataset(rsk, example_rsk_path_oxygen, ProjectSettings())
+    dataset = build_dataset(
+        rsk,
+        example_rsk_path_oxygen,
+        ProjectSettings(),
+        sources={DISSOLVED_OXYGEN_SATURATION: DISSOLVED_OXYGEN_SATURATION.raw},
+    )
 
     oxygen = dataset.channels[DISSOLVED_OXYGEN_SATURATION]
     assert oxygen.metadata == {"source_channel_name": "dissolved_o2_saturation"}
     assert np.array_equal(oxygen.data, rsk.data["dissolved_o2_saturation"])
+
+
+@pytest.mark.requires_example_data
+@pytest.mark.parametrize(
+    "source",
+    [None, DISSOLVED_OXYGEN_SATURATION.derived],
+    ids=["skipped", "derived"],
+)
+def test_build_dataset_skips_read_or_derive_channel_not_declared_raw(
+    example_rsk_path_oxygen: Path,
+    caplog: pytest.LogCaptureFixture,
+    source: DerivedVariable | None,
+) -> None:
+    """A read-or-derive channel not declared raw is never read."""
+    rsk = _read_rsk(example_rsk_path_oxygen)
+
+    with caplog.at_level(logging.INFO, logger="ctd_processing.process.build"):
+        dataset = build_dataset(
+            rsk,
+            example_rsk_path_oxygen,
+            ProjectSettings(),
+            sources={DISSOLVED_OXYGEN_SATURATION: source},
+        )
+
+    assert DISSOLVED_OXYGEN_SATURATION not in dataset.channels
+    assert any(
+        "not declared raw" in r.getMessage()
+        and "dissolved_o2_saturation" in r.getMessage()
+        for r in caplog.records
+    )
 
 
 @pytest.mark.requires_example_data

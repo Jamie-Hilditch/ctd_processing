@@ -24,6 +24,11 @@ else uses it. E.g. `practical_salinity` is despiked before it feeds
 `absolute_salinity`. This is why the engine proceeds variable by variable
 across every dataset rather than dataset by dataset: a pooled fit needs
 every dataset's values for one variable at the same time.
+
+A read-or-derive variable (`ctd_processing.variables.model.MaybeRawVariable`)
+is read like any other channel when `sources` selects its raw component, and
+computed through its derived component when `sources` selects that; either
+way its channel is keyed by the `MaybeRawVariable` itself.
 """
 
 import logging
@@ -43,9 +48,12 @@ from ctd_processing.process.despike import (
 from ctd_processing.variables.model import (
     ChannelVariable,
     DerivedVariable,
+    MaybeRawVariable,
     MetadataVariable,
     RawVariable,
+    Sources,
     Variable,
+    owners,
     resolve,
 )
 
@@ -90,16 +98,16 @@ def _read(dataset: Dataset, variable: Variable) -> Any:
     -------
     Any
         The scalar from `dataset.metadata` for a `MetadataVariable`;
-        the channel's data array for a raw or derived variable.
+        the channel's data array for any other kind of variable.
 
     Raises
     ------
     TypeError
-        If `variable` is none of the three kinds of variable.
+        If `variable` is none of the known kinds of variable.
     """
     if isinstance(variable, MetadataVariable):
         return dataset.metadata[variable.name]
-    if isinstance(variable, RawVariable | DerivedVariable):
+    if isinstance(variable, RawVariable | DerivedVariable | MaybeRawVariable):
         return dataset.channels[variable].data
     raise TypeError(f"Cannot read {variable!r}: unknown kind of variable.")
 
@@ -107,8 +115,9 @@ def _read(dataset: Dataset, variable: Variable) -> Any:
 def _check_inputs(
     datasets: Sequence[Dataset],
     inputs: Sequence[Variable],
-    outputs: Sequence[DerivedVariable],
+    outputs: Sequence[ChannelVariable],
     available: Callable[[Variable], bool],
+    sources: Sources,
 ) -> None:
     """Raise if any dataset lacks a variable that must be read, not computed.
 
@@ -118,11 +127,13 @@ def _check_inputs(
         The datasets being processed.
     inputs : Sequence[Variable]
         The variables that will be read rather than computed.
-    outputs : Sequence[DerivedVariable]
+    outputs : Sequence[ChannelVariable]
         The requested outputs, used to name which ones need a missing
         input.
     available : Callable[[Variable], bool]
         The availability predicate passed to `resolve`.
+    sources : Sources
+        The resolved sources passed to `resolve`.
 
     Raises
     ------
@@ -136,19 +147,23 @@ def _check_inputs(
         needing = [
             output.name
             for output in outputs
-            if variable in resolve([output], available)
+            if variable in resolve([output], available, sources)
         ]
-        where = (
-            f"dataset.metadata has no {variable.name}"
-            if isinstance(variable, MetadataVariable)
-            else f"dataset has no {variable.name} channel"
-        )
+        if isinstance(variable, MetadataVariable):
+            where = f"dataset.metadata has no {variable.name}"
+        elif isinstance(variable, MaybeRawVariable):
+            where = (
+                f"dataset has no {variable.name} channel (it is configured "
+                "to be read, not derived)"
+            )
+        else:
+            where = f"dataset has no {variable.name} channel"
         raise ValueError(f"Cannot compute {', '.join(needing)}: {where}.")
 
 
 def _maybe_despike(
     datasets: Sequence[Dataset],
-    variable: DerivedVariable,
+    variable: ChannelVariable,
     values: list[npt.NDArray[Any]],
     despike: Mapping[ChannelVariable, DespikeSettings],
 ) -> list[npt.NDArray[Any]]:
@@ -167,7 +182,7 @@ def _maybe_despike(
     datasets : Sequence[Dataset]
         The datasets, in the same order as `values`. One is mutated (via
         `Dataset.record`) only if its own replaced count is nonzero.
-    variable : DerivedVariable
+    variable : ChannelVariable
         The variable `values` holds.
     values : list[numpy.typing.NDArray]
         One array per dataset in `datasets`, same order.
@@ -194,37 +209,71 @@ def _maybe_despike(
     return despiked
 
 
-def _evaluate(
-    variable: DerivedVariable,
-    values: Mapping[Variable, list[Any]],
-    index: int,
-) -> npt.NDArray[Any]:
-    """Compute `variable` for one dataset from its dependencies' values.
+def _recipe(variable: Variable, sources: Sources) -> DerivedVariable | None:
+    """Return how `variable` is computed, if it is computed at all.
 
     Parameters
     ----------
-    variable : DerivedVariable
-        The variable to compute.
+    variable : Variable
+        Any variable.
+    sources : Sources
+        Resolved sources.
+
+    Returns
+    -------
+    DerivedVariable or None
+        `variable` itself if it is a derived variable; its derived
+        component if it is a read-or-derive variable `sources` selects to
+        derive; otherwise ``None`` (it is read, not computed).
+    """
+    if isinstance(variable, DerivedVariable):
+        return variable
+    if isinstance(variable, MaybeRawVariable):
+        source = sources.get(variable)
+        if isinstance(source, DerivedVariable):
+            return source
+    return None
+
+
+def _evaluate(
+    recipe: DerivedVariable,
+    values: Mapping[Variable, list[Any]],
+    index: int,
+    owner_of: Mapping[Variable, MaybeRawVariable],
+) -> npt.NDArray[Any]:
+    """Compute `recipe` for one dataset from its dependencies' values.
+
+    Parameters
+    ----------
+    recipe : DerivedVariable
+        How to compute the variable (a derived variable, or a
+        read-or-derive variable's derived component).
     values : Mapping[Variable, list[Any]]
         Every already-evaluated variable's values, one per dataset. Must
-        hold every one of `variable.dependencies`.
+        hold every one of `recipe.dependencies` (a read-or-derive
+        variable's component under its owner -- see `owner_of`).
     index : int
         Which dataset's values to use.
+    owner_of : Mapping[Variable, MaybeRawVariable]
+        Maps each read-or-derive variable's components to it (see
+        `ctd_processing.variables.model.owners`): a dependency on a raw
+        component is read from its owner's channel.
 
     Returns
     -------
     numpy.typing.NDArray
-        ``variable.compute`` applied to that dataset's dependency values,
-        in `variable.dependencies` order.
+        ``recipe.compute`` applied to that dataset's dependency values,
+        in `recipe.dependencies` order.
     """
     arguments = [
-        values[dependency][index] for dependency in variable.dependencies
+        values[owner_of.get(dependency, dependency)][index]
+        for dependency in recipe.dependencies
     ]
-    return variable.compute(*arguments)
+    return recipe.compute(*arguments)
 
 
 def _add_channel(
-    dataset: Dataset, variable: DerivedVariable, channel: Channel
+    dataset: Dataset, variable: ChannelVariable, channel: Channel
 ) -> None:
     """Add `channel` under `variable`, overwriting any channel already there.
 
@@ -232,7 +281,7 @@ def _add_channel(
     ----------
     dataset : Dataset
         The dataset to add `channel` to. Mutated in place.
-    variable : DerivedVariable
+    variable : ChannelVariable
         The variable `channel` holds.
     channel : Channel
         The channel to add.
@@ -246,8 +295,9 @@ def _add_channel(
 
 def compute_variables(
     datasets: list[Dataset],
-    outputs: Sequence[DerivedVariable],
+    outputs: Sequence[DerivedVariable | MaybeRawVariable],
     despike: Mapping[ChannelVariable, DespikeSettings] | None = None,
+    sources: Sources | None = None,
 ) -> list[Dataset]:
     """Compute `outputs` for every dataset, and only what they need.
 
@@ -267,12 +317,18 @@ def compute_variables(
     datasets : list[Dataset]
         The datasets to compute for -- one deployment's profiles, or a
         single full-deployment dataset. Each is mutated in place.
-    outputs : Sequence[DerivedVariable]
-        The derived variables to compute and add.
+    outputs : Sequence[DerivedVariable | MaybeRawVariable]
+        The variables to compute and add. A read-or-derive variable here
+        must be one `sources` selects to derive.
     despike : Mapping[ChannelVariable, DespikeSettings] or None, optional
         Resolved despike settings (see
         `ctd_processing.config.VariableSettings.despike`). Optional;
         defaults to ``None``, meaning nothing is despiked.
+    sources : Sources or None, optional
+        Which component applies to each read-or-derive variable (see
+        `ctd_processing.config.VariableSettings.sources`). Optional;
+        defaults to ``None``, meaning no read-or-derive variable may be
+        needed.
 
     Returns
     -------
@@ -286,12 +342,23 @@ def compute_variables(
         `latitude`, see
         `ctd_processing.process.geolocation.attach_geolocation_to_profiles`),
         or other input that a requested output needs. The message names
-        the missing input and the outputs that need it.
+        the missing input and the outputs that need it. Also (as
+        `ctd_processing.variables.model.UnsatisfiedDependency`) if an
+        output needs a read-or-derive variable that `sources` neither reads
+        nor derives, or if an output is a read-or-derive variable `sources`
+        does not select to derive.
     """
     despike = despike or {}
+    sources = sources or {}
     outputs = tuple(dict.fromkeys(outputs))
     if not outputs or not datasets:
         return datasets
+    for output in outputs:
+        if _recipe(output, sources) is None:
+            raise ValueError(
+                f"Cannot compute {output.name}: it is not configured to be "
+                "derived."
+            )
 
     requested = set(outputs)
 
@@ -300,24 +367,30 @@ def compute_variables(
             return False
         return all(_has(dataset, variable) for dataset in datasets)
 
-    plan = resolve(outputs, available)
-    computed = {
-        variable
+    plan = resolve(outputs, available, sources)
+    owner_of = owners(sources)
+    recipes = {
+        variable: recipe
         for variable in plan
-        if isinstance(variable, DerivedVariable) and not available(variable)
+        if (recipe := _recipe(variable, sources)) is not None
+        and not available(variable)
     }
     _check_inputs(
         datasets,
-        [variable for variable in plan if variable not in computed],
+        [variable for variable in plan if variable not in recipes],
         outputs,
         available,
+        sources,
     )
 
     values: dict[Variable, list[Any]] = {}
     for variable in plan:
-        if isinstance(variable, DerivedVariable) and variable in computed:
+        recipe = recipes.get(variable)
+        if recipe is not None and isinstance(
+            variable, DerivedVariable | MaybeRawVariable
+        ):
             computed_values = [
-                _evaluate(variable, values, index)
+                _evaluate(recipe, values, index, owner_of)
                 for index in range(len(datasets))
             ]
             values[variable] = _maybe_despike(

@@ -1,4 +1,6 @@
-"""Every variable the package knows about: raw, metadata and derived.
+"""Every variable the package knows about.
+
+Raw, metadata, derived, and read-or-derive (`MaybeRawVariable`) variables.
 
 This module is the single source of truth for each variable's name, CF
 metadata, units and (for derived variables) dependencies and compute
@@ -13,6 +15,28 @@ store in a ``.rsk`` file (salinity, sea pressure, depth, density anomaly,
 file. Where this package can compute one itself it is a `DerivedVariable`
 below, recomputed from the (corrected) measured channels. An ``.rsk``
 channel with no matching raw variable is skipped when the file is read.
+
+Read-or-derive variables
+------------------------
+Dissolved oxygen concentration and saturation read-or-derive variables: an
+RBR optode logs one or the other, and pyrsktools/Ruskin can derive either
+from the other and store the result under the *same* channel name. Each is
+read only when declared raw in the configuration, derived only when its
+derived-variable flag is on, and otherwise skipped (see
+`ctd_processing.config.VariableSettings.sources`). Each derived component
+depends on the *other* variable's raw component -- a value is only ever
+derived from a measured one.
+
+Both are per unit volume (umol/L, %), matching what the optode logs.
+`gsw.O2sol` gives solubility per unit mass (umol/kg), so the conversion
+multiplies by potential density, ``(sigma0 + 1000) / 1000`` kg/L: the
+density at 0 dbar, since volumetric solubility refers to water at the sea
+surface. pyrsktools' Weiss (1970) and Garcia & Gordon (1992) conversions
+agree with this to within ~0.1%. RBR saturation is referenced to the same
+Garcia & Gordon / Benson & Krause (1984) solubility `gsw.O2sol` fits. One
+caveat: an optode that logs concentration has salinity compensation applied
+by its firmware (with salinity 35 if it has no CTD), which this package
+does not undo.
 
 CF standard names
 -----------------
@@ -38,6 +62,9 @@ that needed checking against the CF Standard Name Table:
 - ``dissolved_oxygen_saturation`` ->
   ``fractional_saturation_of_oxygen_in_sea_water``: canonical unit ``1``,
   compatible with RBR's ``%``.
+- ``oxygen_per_unit_mass`` -> ``moles_of_oxygen_per_unit_mass_in_sea_water``
+  (canonical ``mol kg-1``), the per-mass counterpart of
+  ``dissolved_oxygen_concentration``.
 - ``density_anomaly`` is ``gsw.sigma0``, potential density anomaly
   referenced to 0 dbar, which is ``sea_water_sigma_theta`` (not
   ``sea_water_sigma_t``, which is referenced to in-situ pressure).
@@ -53,8 +80,10 @@ import numpy.typing as npt
 from ctd_processing.variables.model import (
     CFMetadata,
     DerivedVariable,
+    MaybeRawVariable,
     MetadataVariable,
     RawVariable,
+    ReadableVariable,
     Variable,
 )
 
@@ -72,14 +101,19 @@ __all__ = [
     "CONSERVATIVE_TEMPERATURE",
     "DENSITY_ANOMALY",
     "DISSOLVED_OXYGEN_CONCENTRATION",
+    "DISSOLVED_OXYGEN_CONCENTRATION_DERIVED",
+    "DISSOLVED_OXYGEN_CONCENTRATION_RAW",
     "DISSOLVED_OXYGEN_SATURATION",
+    "DISSOLVED_OXYGEN_SATURATION_DERIVED",
+    "DISSOLVED_OXYGEN_SATURATION_RAW",
     "ELECTRICAL_CONDUCTIVITY",
     "FREEZING_POINT",
     "HALINE_CONTRACTION_COEFFICIENT",
     "LATITUDE",
     "LONGITUDE",
+    "MAYBE_RAW_VARIABLES",
     "OPTICAL_BACKSCATTER",
-    "OXYGEN_CONCENTRATION_FROM_SATURATION",
+    "OXYGEN_PER_UNIT_MASS",
     "OXYGEN_SOLUBILITY",
     "PHYCOERYTHRIN_FLUORESCENCE",
     "POTENTIAL_TEMPERATURE",
@@ -186,25 +220,27 @@ BAROMETER_INTERNAL_TEMPERATURE = RawVariable(
     source_name="barometer_temperature",
     source_units=_DEGREES_C,
 )
-DISSOLVED_OXYGEN_CONCENTRATION = RawVariable(
-    name="dissolved_oxygen_concentration",
-    cf_metadata=CFMetadata(
-        units="umol L-1",
-        long_name="Dissolved oxygen concentration",
-        standard_name=(
-            "mole_concentration_of_dissolved_molecular_oxygen_in_sea_water"
-        ),
+_DISSOLVED_OXYGEN_CONCENTRATION_METADATA = CFMetadata(
+    units="umol L-1",
+    long_name="Dissolved oxygen concentration",
+    standard_name=(
+        "mole_concentration_of_dissolved_molecular_oxygen_in_sea_water"
     ),
+)
+_DISSOLVED_OXYGEN_SATURATION_METADATA = CFMetadata(
+    units="percent",
+    long_name="Dissolved oxygen saturation",
+    standard_name="fractional_saturation_of_oxygen_in_sea_water",
+)
+DISSOLVED_OXYGEN_CONCENTRATION_RAW = RawVariable(
+    name="dissolved_oxygen_concentration",
+    cf_metadata=_DISSOLVED_OXYGEN_CONCENTRATION_METADATA,
     source_name="dissolved_o2_concentration",
     source_units=frozenset({"µmol/l", "µmol/L", "umol/l", "umol/L"}),
 )
-DISSOLVED_OXYGEN_SATURATION = RawVariable(
+DISSOLVED_OXYGEN_SATURATION_RAW = RawVariable(
     name="dissolved_oxygen_saturation",
-    cf_metadata=CFMetadata(
-        units="percent",
-        long_name="Dissolved oxygen saturation",
-        standard_name="fractional_saturation_of_oxygen_in_sea_water",
-    ),
+    cf_metadata=_DISSOLVED_OXYGEN_SATURATION_METADATA,
     source_name="dissolved_o2_saturation",
     source_units=frozenset({"%"}),
 )
@@ -314,24 +350,101 @@ def _freezing_point(
     return gsw.CT_freezing(absolute_salinity, sea_pressure, 0)
 
 
-def _oxygen_from_saturation(
-    solubility: npt.NDArray[Any], saturation: npt.NDArray[Any]
-) -> npt.NDArray[Any]:
-    """Oxygen concentration from measured saturation and the solubility.
+def _litres_per_kilogram(density_anomaly: npt.NDArray[Any]) -> Any:
+    """Kilograms of sea water per litre at the sea surface.
 
     Parameters
     ----------
-    solubility : numpy.typing.NDArray
-        Oxygen solubility at 100% air-sea equilibrium, in umol/kg.
-    saturation : numpy.typing.NDArray
-        Measured dissolved oxygen saturation, in percent.
+    density_anomaly : numpy.typing.NDArray
+        Potential density anomaly referenced to 0 dbar (``gsw.sigma0``),
+        in kg/m3.
 
     Returns
     -------
     numpy.typing.NDArray
-        ``solubility * saturation / 100``, in umol/kg.
+        ``(density_anomaly + 1000) / 1000``, in kg/L.
     """
-    return solubility * (saturation / 100.0)
+    return (density_anomaly + 1000.0) / 1000.0
+
+
+def _oxygen_concentration_from_saturation(
+    saturation: npt.NDArray[Any],
+    solubility: npt.NDArray[Any],
+    density_anomaly: npt.NDArray[Any],
+) -> npt.NDArray[Any]:
+    """Dissolved oxygen concentration from a measured saturation.
+
+    Parameters
+    ----------
+    saturation : numpy.typing.NDArray
+        Measured dissolved oxygen saturation, in percent.
+    solubility : numpy.typing.NDArray
+        Oxygen solubility at 100% air-sea equilibrium (`gsw.O2sol`, Garcia
+        & Gordon 1992 fit to Benson & Krause 1984), in umol/kg.
+    density_anomaly : numpy.typing.NDArray
+        Potential density anomaly (``gsw.sigma0``), in kg/m3.
+
+    Returns
+    -------
+    numpy.typing.NDArray
+        ``saturation / 100 * solubility * (density_anomaly + 1000) / 1000``,
+        in umol/L.
+    """
+    return (
+        saturation / 100.0 * solubility * _litres_per_kilogram(density_anomaly)
+    )
+
+
+def _oxygen_saturation_from_concentration(
+    concentration: npt.NDArray[Any],
+    solubility: npt.NDArray[Any],
+    density_anomaly: npt.NDArray[Any],
+) -> npt.NDArray[Any]:
+    """Dissolved oxygen saturation from a measured concentration.
+
+    The inverse of `_oxygen_concentration_from_saturation`.
+
+    Parameters
+    ----------
+    concentration : numpy.typing.NDArray
+        Measured dissolved oxygen concentration, in umol/L.
+    solubility : numpy.typing.NDArray
+        Oxygen solubility at 100% air-sea equilibrium (`gsw.O2sol`), in
+        umol/kg.
+    density_anomaly : numpy.typing.NDArray
+        Potential density anomaly (``gsw.sigma0``), in kg/m3.
+
+    Returns
+    -------
+    numpy.typing.NDArray
+        ``100 * concentration / (solubility * (density_anomaly + 1000) /
+        1000)``, in percent.
+    """
+    return (
+        100.0
+        * concentration
+        / (solubility * _litres_per_kilogram(density_anomaly))
+    )
+
+
+def _oxygen_per_unit_mass(
+    concentration: npt.NDArray[Any], density_anomaly: npt.NDArray[Any]
+) -> npt.NDArray[Any]:
+    """Dissolved oxygen per unit mass from a per-volume concentration.
+
+    Parameters
+    ----------
+    concentration : numpy.typing.NDArray
+        Dissolved oxygen concentration, in umol/L.
+    density_anomaly : numpy.typing.NDArray
+        Potential density anomaly (``gsw.sigma0``), in kg/m3.
+
+    Returns
+    -------
+    numpy.typing.NDArray
+        ``concentration * 1000 / (density_anomaly + 1000)``, in umol/kg.
+    """
+    return concentration / _litres_per_kilogram(density_anomaly)
 
 
 SEA_PRESSURE = DerivedVariable(
@@ -470,17 +583,53 @@ OXYGEN_SOLUBILITY = DerivedVariable(
         LATITUDE,
     ),
 )
-OXYGEN_CONCENTRATION_FROM_SATURATION = DerivedVariable(
-    name="oxygen_concentration_from_saturation",
+DISSOLVED_OXYGEN_CONCENTRATION_DERIVED = DerivedVariable(
+    name="dissolved_oxygen_concentration",
+    cf_metadata=_DISSOLVED_OXYGEN_CONCENTRATION_METADATA,
+    compute=_oxygen_concentration_from_saturation,
+    dependencies=(
+        DISSOLVED_OXYGEN_SATURATION_RAW,
+        OXYGEN_SOLUBILITY,
+        DENSITY_ANOMALY,
+    ),
+)
+DISSOLVED_OXYGEN_SATURATION_DERIVED = DerivedVariable(
+    name="dissolved_oxygen_saturation",
+    cf_metadata=_DISSOLVED_OXYGEN_SATURATION_METADATA,
+    compute=_oxygen_saturation_from_concentration,
+    dependencies=(
+        DISSOLVED_OXYGEN_CONCENTRATION_RAW,
+        OXYGEN_SOLUBILITY,
+        DENSITY_ANOMALY,
+    ),
+)
+
+# ---------------------------------------------------------------------------
+# Read-or-derive variables.
+# ---------------------------------------------------------------------------
+
+DISSOLVED_OXYGEN_CONCENTRATION = MaybeRawVariable(
+    raw=DISSOLVED_OXYGEN_CONCENTRATION_RAW,
+    derived=DISSOLVED_OXYGEN_CONCENTRATION_DERIVED,
+)
+DISSOLVED_OXYGEN_SATURATION = MaybeRawVariable(
+    raw=DISSOLVED_OXYGEN_SATURATION_RAW,
+    derived=DISSOLVED_OXYGEN_SATURATION_DERIVED,
+)
+
+# ---------------------------------------------------------------------------
+# Derived from read-or-derive variables.
+# ---------------------------------------------------------------------------
+
+OXYGEN_PER_UNIT_MASS = DerivedVariable(
+    name="oxygen_per_unit_mass",
     cf_metadata=CFMetadata(
         units="umol kg-1",
-        long_name="Dissolved oxygen concentration (derived from saturation)",
-        standard_name=(
-            "mole_concentration_of_dissolved_molecular_oxygen_in_sea_water"
-        ),
+        long_name="Dissolved oxygen per unit mass",
+        standard_name="moles_of_oxygen_per_unit_mass_in_sea_water",
     ),
-    compute=_oxygen_from_saturation,
-    dependencies=(OXYGEN_SOLUBILITY, DISSOLVED_OXYGEN_SATURATION),
+    compute=_oxygen_per_unit_mass,
+    dependencies=(DISSOLVED_OXYGEN_CONCENTRATION, DENSITY_ANOMALY),
 )
 
 # ---------------------------------------------------------------------------
@@ -520,7 +669,7 @@ _ALL: tuple[Variable, ...] = (
     THERMAL_EXPANSION_COEFFICIENT,
     HALINE_CONTRACTION_COEFFICIENT,
     OXYGEN_SOLUBILITY,
-    OXYGEN_CONCENTRATION_FROM_SATURATION,
+    OXYGEN_PER_UNIT_MASS,
 )
 
 
@@ -553,9 +702,28 @@ def _index_by_name(variables: tuple[Variable, ...]) -> Mapping[str, Variable]:
 
 
 VARIABLES: Mapping[str, Variable] = _index_by_name(_ALL)
-"""Every catalogued variable, keyed by its `name`."""
+"""Every catalogued (public) variable, keyed by its `name`.
 
-RAW_VARIABLES: Mapping[str, RawVariable] = types.MappingProxyType(
-    {v.source_name: v for v in _ALL if isinstance(v, RawVariable)}
+A `MaybeRawVariable`'s components are not included: they share its name,
+and only the `MaybeRawVariable` itself is ever named outside the catalog.
+"""
+
+MAYBE_RAW_VARIABLES: tuple[MaybeRawVariable, ...] = tuple(
+    v for v in _ALL if isinstance(v, MaybeRawVariable)
 )
-"""Every raw variable, keyed by its pyrsktools `source_name`."""
+"""Every read-or-derive variable."""
+
+RAW_VARIABLES: Mapping[str, ReadableVariable] = types.MappingProxyType(
+    {
+        (v.source_name if isinstance(v, RawVariable) else v.raw.source_name): v
+        for v in _ALL
+        if isinstance(v, RawVariable | MaybeRawVariable)
+    }
+)
+"""Every variable that can be read from a ``.rsk`` file, keyed by the
+pyrsktools channel ``longName`` it is read from.
+
+A read-or-derive variable is keyed by its raw component's `source_name`
+but maps to the `MaybeRawVariable` itself, the key its channel is stored
+under.
+"""

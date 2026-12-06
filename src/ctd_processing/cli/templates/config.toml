@@ -108,10 +108,13 @@
 
 # [process.raw_channels.<name>] sections are optional and configure
 # per-channel processing of the *raw* channels built from a deployment's
-# .rsk data. <name> is a catalogued raw variable's name -- e.g. "temperature",
-# "electrical_conductivity" -- not the pyrsktools channel name and not
-# the full CF standard_name. A channel with
-# no section here just uses the defaults below. Section names depend on
+# .rsk data. <name> is a catalogued raw variable's name -- e.g.
+# "temperature", "electrical_conductivity" -- not the pyrsktools channel
+# name and not the full CF standard_name. A raw channel with no section
+# here just uses the defaults below. A read-or-derive variable (the
+# dissolved oxygen variables -- see [process.derived_variables] below) is
+# different: it is read only if it has a section here, even an empty one.
+# Section names depend on
 # which channels your instrument reports; the example below is
 # illustrative, not required.
 #
@@ -423,14 +426,39 @@
 # exists for this quantity.
 # haline_contraction = false
 
-# oxygen_concentration (default: false): oxygen concentration derived
-# from a measured dissolved_oxygen_saturation channel and the oxygen
-# solubility at 100% air-sea equilibrium, added under
-# "oxygen_concentration_from_saturation". Unlike every other field
-# above, this one's input isn't present on every dataset -- if enabled
-# and the dataset has no dissolved_oxygen_saturation channel, an error
-# is raised rather than silently skipping it.
-# oxygen_concentration = false
+# Dissolved oxygen. An RBR optode logs either dissolved oxygen
+# saturation (%) or concentration (umol/L), and Ruskin/pyrsktools can
+# derive either one from the other and store it under the same name, so
+# both are "read-or-derive" variables. Each is, per deployment, exactly
+# one of:
+#   - read: it has a [process.raw_channels.<name>] table (an empty table
+#     is enough), e.g. [process.raw_channels.dissolved_oxygen_saturation];
+#   - derived: its flag below is true;
+#   - skipped (the default): neither -- it is not read even if the .rsk
+#     file contains it.
+# Declaring one both read and derived is an error. A value can only be
+# derived from a measured one, so deriving concentration requires
+# saturation to be read (and vice versa), and an output whose inputs are
+# neither read nor derived is an error at load time. Use
+# [instruments.<serial_number>.process] to configure instruments that
+# log different oxygen variables.
+
+# dissolved_oxygen_concentration (default: false): derive dissolved
+# oxygen concentration, in umol/L, from the measured
+# dissolved_oxygen_saturation and the oxygen solubility at 100% air-sea
+# equilibrium (gsw.O2sol), added under "dissolved_oxygen_concentration".
+# dissolved_oxygen_concentration = false
+
+# dissolved_oxygen_saturation (default: false): derive dissolved oxygen
+# saturation, in percent, from the measured
+# dissolved_oxygen_concentration, added under
+# "dissolved_oxygen_saturation".
+# dissolved_oxygen_saturation = false
+
+# oxygen_per_unit_mass (default: false): dissolved oxygen per unit mass,
+# in umol/kg, from dissolved_oxygen_concentration (read or derived),
+# added under "oxygen_per_unit_mass".
+# oxygen_per_unit_mass = false
 
 # [process.despiking] sets the project-wide default despike settings --
 # a channel is smoothed with a rolling median filter to get a "reference"
@@ -493,10 +521,11 @@
 
 # [process.channels.<name>] sections are optional and configure
 # per-channel output settings: despiking and output precision. <name>
-# is a catalogued raw or derived variable's name: raw variables (e.g.
-# "temperature") and derived variables (e.g. "practical_salinity",
-# "density_anomaly" -- the names [process.derived_variables]'s outputs
-# are written under) share the one catalog namespace. A channel with no section here is not
+# is a catalogued raw, derived or read-or-derive variable's name: raw
+# variables (e.g. "temperature") and derived variables (e.g.
+# "practical_salinity", "density_anomaly" -- the names
+# [process.derived_variables]'s outputs are written under) share the one
+# catalog namespace. A channel with no section here is not
 # despiked and is written in output_dtype's project-wide default below.
 #
 # despike (default: false): whether to despike this channel, using

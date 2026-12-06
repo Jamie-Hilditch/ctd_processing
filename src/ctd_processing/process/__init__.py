@@ -162,13 +162,17 @@ def process_deployment(
         variable_settings.read_channels,
         process_settings.start_time,
         process_settings.end_time,
+        variable_settings.sources,
     )
     dataset = process_raw_channels(dataset, variable_settings)
     dataset.metadata[ATMOSPHERIC_PRESSURE_REFERENCE.name] = (
         variable_settings.atmospheric_pressure
     )
     (dataset,) = compute_variables(
-        [dataset], [SEA_PRESSURE], variable_settings.despike
+        [dataset],
+        [SEA_PRESSURE],
+        variable_settings.despike,
+        variable_settings.sources,
     )
     profiles = find_profiles(dataset, process_settings.profiles)
     logger.info("Identified %d profile(s) in %s", len(profiles), file)
@@ -204,6 +208,7 @@ def process_deployment(
             profile_datasets,
             variable_settings.derived_outputs,
             variable_settings.despike,
+            variable_settings.sources,
         )
 
         for index, profile_dataset in enumerate(profile_datasets):

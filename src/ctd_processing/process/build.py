@@ -12,7 +12,12 @@ from ctd_processing.logging_utils import log_verbose
 from ctd_processing.process.channel import Channel
 from ctd_processing.process.dataset import Dataset
 from ctd_processing.variables.catalog import RAW_VARIABLES
-from ctd_processing.variables.model import RawVariable
+from ctd_processing.variables.model import (
+    MaybeRawVariable,
+    ReadableVariable,
+    Sources,
+    raw_source,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -46,16 +51,22 @@ def build_dataset(
     rsk: pyrsktools.RSK,
     file: Path,
     project: ProjectSettings,
-    read_channels: Sequence[RawVariable] = (),
+    read_channels: Sequence[ReadableVariable] = (),
     start_time: datetime.datetime | None = None,
     end_time: datetime.datetime | None = None,
+    sources: Sources | None = None,
 ) -> Dataset:
     """Build a `Dataset` from an opened, read `pyrsktools.RSK`.
 
     Only channels that are catalogued raw variables are read (see
     `ctd_processing.variables.catalog.RAW_VARIABLES`): each is matched by
-    its pyrsktools ``longName`` and added under its `RawVariable`. Every
-    other channel -- a quantity RBR's Ruskin software or pyrsktools
+    its pyrsktools ``longName`` and added under its `RawVariable`. A
+    read-or-derive variable (`MaybeRawVariable`) is read, and added under
+    the `MaybeRawVariable` itself, only if `sources` selects its raw
+    component; otherwise its channel is skipped even if present -- it is
+    to be derived (and a pyrsktools/Ruskin-derived value stored under the
+    same name must not be mistaken for a measured one) or not used at
+    all. Every other channel -- a quantity RBR's Ruskin software or pyrsktools
     derived and stored in the file (e.g. salinity, sea pressure, depth),
     or a sensor not yet in the catalog -- is skipped, with one INFO log
     naming them. The file's units for each channel are checked against the
@@ -74,11 +85,12 @@ def build_dataset(
         provenance.
     project : ProjectSettings
         Project metadata to attach to the returned Dataset.
-    read_channels : Sequence[RawVariable], optional
-        Restrict extraction to exactly these raw variables (see
+    read_channels : Sequence[ReadableVariable], optional
+        Restrict extraction to exactly these variables (see
         `ctd_processing.config.ProcessSettings.read_channels`). Optional;
         if empty (the default), every catalogued raw variable with data
-        present in this schedule is extracted.
+        present in this schedule is extracted, plus every read-or-derive
+        variable `sources` declares raw.
     start_time, end_time : datetime.datetime or None, optional
         The bounds (see `ctd_processing.config.ProcessSettings.start_time`/
         `end_time`) `rsk`'s `readdata` was actually called with, if any --
@@ -86,6 +98,10 @@ def build_dataset(
         provenance, purely for recording; `rsk.data` is trusted to already
         reflect them. Optional; defaults to ``None`` (no restriction was
         applied).
+    sources : Sources or None, optional
+        Which component applies to each read-or-derive variable (see
+        `ctd_processing.config.VariableSettings.sources`). Optional;
+        defaults to ``None``, meaning no read-or-derive variable is read.
 
     Returns
     -------
@@ -100,9 +116,9 @@ def build_dataset(
     ValueError
         If `rsk.instrument`, `rsk.epoch`, or `rsk.deployment` is ``None``
         (i.e. `rsk` was not opened and read first), if `read_channels`
-        names a raw variable not found among `rsk.channels` with data
-        present in this schedule, or if a raw variable's channel is
-        recorded in units its `RawVariable.source_units` does not accept.
+        names a variable not found among `rsk.channels` with data
+        present in this schedule, or if a variable's channel is recorded
+        in units its `RawVariable.source_units` does not accept.
     """
     if rsk.instrument is None or rsk.epoch is None or rsk.deployment is None:
         raise ValueError(
@@ -130,9 +146,11 @@ def build_dataset(
     dataset.record(f"read from {file}")
     log_verbose(logger, "read from %s", file)
 
+    sources = sources or {}
     requested = set(read_channels) if read_channels else None
-    found: set[RawVariable] = set()
+    found: set[ReadableVariable] = set()
     skipped: list[str] = []
+    not_declared_raw: list[str] = []
 
     data_field_names = rsk.data.dtype.names or ()
     for rsk_channel in rsk.channels:
@@ -147,17 +165,23 @@ def build_dataset(
         if variable is None:
             skipped.append(rsk_channel.longName)
             continue
+        if isinstance(variable, MaybeRawVariable) and (
+            sources.get(variable) is not variable.raw
+        ):
+            not_declared_raw.append(rsk_channel.longName)
+            continue
         if requested is not None and variable not in requested:
             continue
         found.add(variable)
 
+        source_units = raw_source(variable).source_units
         units = {rsk_channel.units, rsk_channel.unitsPlainText}
-        if not units & variable.source_units:
+        if not units & source_units:
             raise ValueError(
                 f"Channel {rsk_channel.longName!r} in {file} is recorded in "
                 f"units {rsk_channel.unitsPlainText or rsk_channel.units!r}, "
                 f"but {variable.name!r} expects one of "
-                f"{sorted(variable.source_units)!r}."
+                f"{sorted(source_units)!r}."
             )
 
         channel = Channel(
@@ -173,6 +197,13 @@ def build_dataset(
             "variables: %s",
             len(skipped),
             ", ".join(skipped),
+        )
+    if not_declared_raw:
+        logger.info(
+            "Not reading %d read-or-derive channel(s) not declared raw in "
+            "[process.raw_channels]: %s",
+            len(not_declared_raw),
+            ", ".join(not_declared_raw),
         )
 
     if requested is not None:

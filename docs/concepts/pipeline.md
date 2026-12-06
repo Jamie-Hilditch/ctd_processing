@@ -47,8 +47,10 @@ Each deployment then runs through
    from the read `RSK`, mapping each RBR channel to its catalogued raw
    variable (see [the variable catalog](variables.md)), restricted to
    `read_channels` if set. Channels that are not catalogued raw variables —
-   including everything Ruskin derived itself — are skipped, and a channel
-   whose units don't match the catalog is an error.
+   including everything Ruskin derived itself — are skipped, as is a
+   read-or-derive variable (dissolved oxygen) not declared raw in
+   `[process.raw_channels]`. A channel whose units don't match the catalog
+   is an error.
 5. **Raw channel corrections and despiking** —
    [`process_raw_channels`](../api/process.md) applies `remove_holds`,
    `shift`, and `offset` per `[process.raw_channels.<name>]`, then despikes

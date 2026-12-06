@@ -123,7 +123,25 @@ configured, with no numeric fallback.
 `absolute_salinity`, `conservative_temperature`, and `potential_density` are
 enabled by default; `potential_temperature`, `sound_speed`, `density`,
 `spiciness`, `freezing_point`, `thermal_expansion`, `haline_contraction`,
-and `oxygen_concentration` are opt-in.
+`dissolved_oxygen_concentration`, `dissolved_oxygen_saturation`, and
+`oxygen_per_unit_mass` are opt-in.
+
+The two dissolved-oxygen variables are *read-or-derive* variables: an RBR
+optode logs one or the other. Each is read only if it has a
+`[process.raw_channels.<name>]` table (an empty table is enough), derived
+only if its flag here is `true`, and otherwise skipped — not read even if
+the `.rsk` file contains it. Declaring one both read and derived is an
+error, and so is enabling an output whose inputs are neither read nor
+derived; both are reported when the configuration is loaded. For example,
+for an optode that logs saturation:
+
+```toml
+[process.raw_channels.dissolved_oxygen_saturation]
+
+[process.derived_variables]
+dissolved_oxygen_concentration = true
+oxygen_per_unit_mass = true
+```
 
 Variables are computed on demand: only the enabled outputs and whatever they
 depend on are computed, and only the inputs they need are required. With
